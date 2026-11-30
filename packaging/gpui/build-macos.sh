@@ -54,7 +54,11 @@ hdiutil detach "$mount_dir" -quiet
 
 installed="$scratch/Installed.app"
 codesign --verify --strict --deep "$installed"
-"$installed/Contents/MacOS/wondershot-gpui" --self-check
+installed_binary="$installed/Contents/MacOS/wondershot-gpui"
+"$installed_binary" --self-check
+# Exercise startup's real socket bind and teardown without opening a GUI.
+env -u XDG_RUNTIME_DIR "$installed_binary" \
+    --library "$scratch/launch-check/Library/Application Support/wondershot/gpui-preview" --quit
 for tool in ffmpeg ffprobe; do
     "$installed/Contents/Resources/$tool" -version > /dev/null
 done

@@ -22,6 +22,16 @@ Use `--self-check` and `--media-check` for headless diagnostics. The [Linux pack
 
 The GPUI macOS preview workflow on `gpui-rewrite` builds an Apple silicon DMG and an Intel DMG as Actions artifacts. It installs as **WonderShot GPUI Preview** with a separate settings file and capture folder. The DMG is ad-hoc signed for testing. Install it by opening the DMG and dragging the app to Applications.
 
+To build and run it from source on a Mac, select Xcode with the macOS 26 SDK. The workflow uses Xcode 26.3. Run these commands from the repository root:
+
+```sh
+rustup toolchain install 1.95.0 --profile minimal
+xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+cargo +1.95.0 run --locked --features macos-preview --manifest-path crates/wondershot-gpui/Cargo.toml
+```
+
+Install FFmpeg with `brew install ffmpeg` to try video playback and editing. The `macos-preview` feature keeps source builds on the preview settings and capture folder.
+
 ## Existing captures
 
 The still editor reads and writes WonderShot version 1 sidecars with their editable base images. It renders the outgoing PNG during autosave. Unknown sidecar versions and unsupported data are preserved, with editing blocked where saving could discard metadata.

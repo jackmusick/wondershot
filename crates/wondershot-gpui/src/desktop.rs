@@ -40,21 +40,16 @@ pub struct DesktopState {
 }
 
 impl DesktopState {
-    /// Uses `$XDG_RUNTIME_DIR/wondershot-gpui` when available. If the desktop
-    /// environment has no runtime directory, use a private sibling of the
-    /// active configuration rather than a shared `/tmp` name.
+    /// Uses `$XDG_RUNTIME_DIR/wondershot-gpui` when available. Otherwise macOS
+    /// uses its per-user temporary directory, and other platforms use a private
+    /// sibling of the active configuration.
     pub fn for_config(config_path: impl Into<PathBuf>) -> Result<Self, DesktopError> {
         let config_path = identity_path(config_path.into())?;
         let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|path| path.is_dir())
             .map(|path| path.join("wondershot-gpui"))
-            .unwrap_or_else(|| {
-                config_path
-                    .parent()
-                    .unwrap_or_else(|| Path::new("."))
-                    .join(".wondershot-gpui-runtime")
-            });
+            .unwrap_or_else(|| default_runtime_dir(&config_path));
         Ok(Self {
             config_path,
             runtime_dir,
@@ -78,9 +73,14 @@ impl DesktopState {
         let mut hasher = DefaultHasher::new();
         "io.github.jackmusick.wondershot.gpui".hash(&mut hasher);
         self.config_path.hash(&mut hasher);
+        let prefix = if cfg!(target_os = "macos") {
+            ""
+        } else {
+            "wondershot-gpui-"
+        };
         let path = self
             .runtime_dir
-            .join(format!("wondershot-gpui-{:016x}.sock", hasher.finish()));
+            .join(format!("{prefix}{:016x}.sock", hasher.finish()));
         // Unix domain sockets reserve a small, platform-dependent path budget.
         // Fail safely instead of silently using a less isolated global name.
         if path.to_string_lossy().len() > 96 {
@@ -90,6 +90,19 @@ impl DesktopState {
         }
         Ok(path)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn default_runtime_dir(_config_path: &Path) -> PathBuf {
+    std::env::temp_dir().join("wondershot-gpui")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn default_runtime_dir(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(".wondershot-gpui-runtime")
 }
 
 /// Result of attempting to own this GPUI configuration's singleton endpoint.
