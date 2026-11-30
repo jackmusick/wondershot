@@ -223,14 +223,11 @@ fn install_macos_menu(main: WindowHandle<app::Gallery>, cx: &mut App) {
             app.command(app::Command::Quit, window, cx)
         });
     });
-    cx.set_menus(vec![Menu {
-        name: "WonderShot".into(),
-        items: vec![
-            MenuItem::action("Settings…", OpenSettings),
-            MenuItem::separator(),
-            MenuItem::os_submenu("Services", SystemMenuType::Services),
-            MenuItem::separator(),
-            MenuItem::action("Quit WonderShot", QuitWonderShot),
-        ],
-    }]);
+    cx.set_menus(vec![Menu::new("WonderShot").items([
+        MenuItem::action("Settings…", OpenSettings),
+        MenuItem::separator(),
+        MenuItem::os_submenu("Services", SystemMenuType::Services),
+        MenuItem::separator(),
+        MenuItem::action("Quit WonderShot", QuitWonderShot),
+    ])]);
 }
