@@ -211,27 +211,36 @@ impl Gallery {
     fn toolbar(&self, window: &Window, cx: &Context<Self>) -> Div {
         let theme = self.theme;
         let (visible, hidden) = self.toolbar_split(window);
-        let capture = self.tool_control(
-            ToolButton::new(
-                Command::Capture(CaptureTarget::Region),
-                "capture",
-                "Capture",
-                58.,
+        let capture = self
+            .tool_control(
+                ToolButton::new(
+                    Command::Capture(CaptureTarget::Region),
+                    "capture",
+                    "Capture",
+                    58.,
+                )
+                .enabled(!self.busy),
+                cx,
             )
-            .enabled(!self.busy),
-            cx,
-        );
+            .h_full()
+            .rounded(px(0.))
+            .border_color(transparent_black());
         let modes = self
             .action_control(
                 "capture-modes",
-                "▾",
+                theme::icon("chevron-down", 13., theme.accent),
                 Command::CaptureMenu,
                 false,
                 !self.busy,
                 cx,
             )
             .w(px(20.))
+            .min_w(px(20.))
+            .h_full()
             .px_0()
+            .border_0()
+            .rounded(px(0.))
+            .bg(rgb(theme.selection))
             .aria_label("Capture and recording modes")
             .tooltip(move |_, cx| {
                 cx.new(|_| ToolTip("Capture and recording modes".into(), theme))
@@ -271,7 +280,26 @@ impl Gallery {
             .bg(rgb(theme.toolbar))
             .border_b_1()
             .border_color(rgb(theme.line))
-            .child(div().flex().items_center().child(capture).child(modes))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(50.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(theme.line_strong))
+                    .bg(rgb(theme.selection))
+                    .overflow_hidden()
+                    .child(capture)
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(1.))
+                            .h(px(24.))
+                            .bg(rgb(theme.line_strong)),
+                    )
+                    .child(modes),
+            )
             .children(
                 globals
                     .into_iter()

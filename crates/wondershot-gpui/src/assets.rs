@@ -36,6 +36,7 @@ impl AssetSource for Assets {
             "delete" => include_bytes!("../assets/icons/delete.svg"),
             "apply" => include_bytes!("../assets/icons/apply.svg"),
             "more" => include_bytes!("../assets/icons/more.svg"),
+            "chevron-down" => include_bytes!("../assets/icons/chevron-down.svg"),
             "minimize" => include_bytes!("../assets/icons/minimize.svg"),
             "maximize" => include_bytes!("../assets/icons/maximize.svg"),
             "close" => include_bytes!("../assets/icons/close.svg"),
