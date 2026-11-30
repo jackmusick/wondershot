@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Wondershot (GPUI)
+Comment=Screenshot & screen-recording with annotation
+Exec=wondershot-gpui %U
+Icon=io.github.jackmusick.wondershot.gpui
+Terminal=false
+Categories=Utility;Graphics;
+StartupNotify=true
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
+MimeType=x-scheme-handler/wondershot;

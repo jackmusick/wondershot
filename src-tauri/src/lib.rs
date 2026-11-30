@@ -1,6 +1,4 @@
-mod ai;
 mod commands;
-mod graph;
 mod hotkeys;
 mod logging;
 #[cfg(target_os = "macos")]
@@ -10,12 +8,12 @@ mod media_server;
 mod macos_check;
 #[cfg(target_os = "macos")]
 mod macos_permissions;
-mod share;
 mod watcher;
 
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
 use wondershot_core::cli::{parse_args, CliAction};
+use wondershot_core::{ai, graph, share};
 
 fn configure_camera_bubble_window(app: &tauri::AppHandle) {
     use tauri::Manager;
@@ -690,6 +688,7 @@ pub fn run() {
             media_server::media_server_port,
             commands::grab_frame,
             commands::apply_blur,
+            commands::migrate_video_draft,
             commands::export_gif,
             commands::trim_video,
             commands::cut_video,

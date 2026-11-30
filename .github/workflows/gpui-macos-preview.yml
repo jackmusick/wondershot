@@ -1,0 +1,52 @@
+name: GPUI macOS preview
+
+on:
+  push:
+    branches: [gpui-rewrite]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gpui-macos-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.ref_name == 'gpui-rewrite'
+    name: macOS / ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          brew list ffmpeg >/dev/null 2>&1 || brew install ffmpeg
+          xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Build GPUI
+        run: cargo +1.95.0 build --release --locked --features macos-preview --manifest-path crates/wondershot-gpui/Cargo.toml
+      - name: Package and verify disk image
+        run: |
+          bash packaging/gpui/build-macos.sh \
+            crates/wondershot-gpui/target/release/wondershot-gpui \
+            "artifacts/WonderShot-GPUI-Preview-${{ matrix.arch }}.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WonderShot-GPUI-Preview-${{ matrix.arch }}
+          path: artifacts/*.dmg
+          if-no-files-found: error

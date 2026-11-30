@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { migrateVideoDrafts } from '$lib/mediaEdits';
   import type { CaptureOutcome } from '$lib/types';
   import { get } from 'svelte/store';
   import { loadLibrary, takeCapture, completeCapture, openEditorByPath, importPaths, trashItems, selectedCapturePaths, chooseImport, importBusy, importError } from '$lib/stores';
@@ -20,6 +21,7 @@
     let disposed = false;
     const uns: Array<() => void> = [];
     if (typeof (globalThis as any).__TAURI_INTERNALS__ !== 'undefined') {
+      void migrateVideoDrafts(ipcInvoke);
       void import('@tauri-apps/api/webview').then(async ({ getCurrentWebview }) => {
         const un = await getCurrentWebview().onDragDropEvent(({ payload }) => {
           dropping = payload.type === 'enter' || payload.type === 'over';

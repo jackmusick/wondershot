@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { registerMediaEditor, renderVideoDraft } from '$lib/mediaEdits';
+  import { registerMediaEditor, renderVideoDraft, saveVideoDraft } from '$lib/mediaEdits';
   import { mediaSrc, ipcInvoke } from '$lib/ipc';
   import { loadLibrary, captures, activeItem } from '$lib/stores';
   import { get } from 'svelte/store';
@@ -108,7 +108,17 @@
     } catch { redactions = []; }
   });
   $effect(() => {
-    try { localStorage.setItem(`wondershot-video-blurs:${path}`, JSON.stringify(redactions)); } catch { /* storage may be unavailable */ }
+    try {
+      const key = `wondershot-video-blurs:${path}`;
+      const serialized = JSON.stringify(redactions);
+      const previous = localStorage.getItem(key);
+      localStorage.setItem(key, serialized);
+      if ((previous ?? '[]') !== serialized && typeof (globalThis as any).__TAURI_INTERNALS__ !== 'undefined') {
+        void saveVideoDraft(path, redactions, false, ipcInvoke).catch(error => {
+          console.warn('Could not save the portable video draft', error);
+        });
+      }
+    } catch { /* storage may be unavailable */ }
   });
   let transformDrag: { index: number; mode: 'move' | 'resize'; x: number; y: number; original: Redaction; recorded: boolean } | null = null;
   function selectRegion(i: number) {

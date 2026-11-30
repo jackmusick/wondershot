@@ -201,6 +201,21 @@ pub fn whoami(token: &str) -> Result<String, String> {
 
 // -- SharePoint browse -------------------------------------------------------
 
+/// Discover SharePoint sites using the current connection's cached token.
+/// This is the shell-facing equivalent of [`sites_search`].
+pub fn discover_sites(query: &str) -> Result<Vec<Value>, String> {
+    let token = ensure_access_token()?;
+    sites_search(&token, query)
+}
+
+/// Discover document libraries for a SharePoint site using the current
+/// connection's cached token. The returned drive IDs can be saved as
+/// `graph_drive_id` for sharing uploads.
+pub fn discover_site_drives(site_id: &str) -> Result<Vec<Value>, String> {
+    let token = ensure_access_token()?;
+    site_drives(&token, site_id)
+}
+
 pub fn sites_search(token: &str, query: &str) -> Result<Vec<Value>, String> {
     let q = urlencoding_minimal(query);
     let out = graph_get(&format!("{GRAPH}/sites?search={q}"), token)?;
@@ -266,6 +281,106 @@ fn urlencoding_minimal(s: &str) -> String {
 
 /// The custom-scheme redirect registered in Entra.
 pub const REDIRECT_URI: &str = "wondershot://auth";
+
+/// Resolve a configured Entra client ID, falling back to Wondershot's public
+/// application registration when the setting is blank.
+pub fn configured_client_id(client_id: &str) -> String {
+    let client_id = client_id.trim();
+    if client_id.is_empty() {
+        DEFAULT_CLIENT_ID.to_string()
+    } else {
+        client_id.to_string()
+    }
+}
+
+/// State for one browser-based Microsoft sign-in. Call [`Self::begin`], open
+/// [`Self::authorize_url`] in the system browser, and pass the
+/// `wondershot://auth?...` callback to [`Self::complete`] on a worker thread.
+#[derive(Debug, Clone)]
+pub struct InteractiveAuth {
+    client_id: String,
+    verifier: String,
+    state: String,
+    authorize_url: String,
+}
+
+impl InteractiveAuth {
+    pub fn begin(client_id: &str) -> Self {
+        let client_id = configured_client_id(client_id);
+        let (verifier, challenge) = pkce();
+        let state: String = pkce().0.chars().take(32).collect();
+        let authorize_url = authorize_url(&client_id, &challenge, &state);
+        Self {
+            client_id,
+            verifier,
+            state,
+            authorize_url,
+        }
+    }
+
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    pub fn state(&self) -> &str {
+        &self.state
+    }
+
+    pub fn authorize_url(&self) -> &str {
+        &self.authorize_url
+    }
+
+    /// Validate and extract the authorization code from the registered custom
+    /// callback. Callers may ignore unrelated deep links by handling this
+    /// error and continuing to wait.
+    pub fn accept_callback(&self, callback: &str) -> Result<String, String> {
+        if callback != REDIRECT_URI && !callback.starts_with(&format!("{REDIRECT_URI}?")) {
+            return Err("unexpected authorization callback".into());
+        }
+        let (code, state) = parse_callback(callback)?;
+        if state != self.state {
+            return Err("authorization callback did not match this sign-in attempt".into());
+        }
+        Ok(code)
+    }
+
+    /// Exchange a validated callback, determine the account label, and persist
+    /// refresh tokens. This performs network I/O and should run off the UI
+    /// thread.
+    pub fn complete(&self, callback: &str) -> Result<String, String> {
+        self.exchange(callback)?.save()
+    }
+
+    /// Exchange the callback without storing the credentials until the
+    /// caller confirms this sign-in attempt is still current.
+    pub fn exchange(&self, callback: &str) -> Result<GraphConnection, String> {
+        let code = self.accept_callback(callback)?;
+        let tokens = exchange_code(&self.client_id, &code, &self.verifier)?;
+        let token = tokens
+            .get("access_token")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let account = whoami(token).unwrap_or_else(|_| "connected".into());
+        Ok(GraphConnection {
+            tokens,
+            client_id: self.client_id.clone(),
+            account,
+        })
+    }
+}
+
+pub struct GraphConnection {
+    tokens: Value,
+    client_id: String,
+    account: String,
+}
+
+impl GraphConnection {
+    pub fn save(self) -> Result<String, String> {
+        save_tokens(&self.tokens, &self.client_id, &self.account)?;
+        Ok(self.account)
+    }
+}
 
 /// A URL-safe random string (PKCE verifier / CSRF state) from the OS RNG.
 fn random_urlsafe(len: usize) -> String {
@@ -400,6 +515,27 @@ mod auth_tests {
         assert!(url.contains("code_challenge_method=S256"));
         assert!(url.contains("redirect_uri=wondershot%3A%2F%2Fauth"));
         assert!(url.contains("response_type=code"));
+    }
+
+    #[test]
+    fn interactive_auth_is_bound_to_the_registered_callback_and_state() {
+        let auth = InteractiveAuth::begin("  client-id  ");
+        assert_eq!(auth.client_id(), "client-id");
+        assert!(auth.authorize_url().starts_with(AUTH_BASE));
+        assert!(auth
+            .authorize_url()
+            .contains("redirect_uri=wondershot%3A%2F%2Fauth"));
+        assert!(auth
+            .accept_callback("wondershot://auth?code=code&state=wrong")
+            .is_err());
+        assert_eq!(
+            auth.accept_callback(&format!(
+                "wondershot://auth?code=code&state={}",
+                auth.state()
+            ))
+            .unwrap(),
+            "code"
+        );
     }
 
     #[test]

@@ -23,9 +23,13 @@ pub fn health() -> String {
 pub async fn authorize_media_capture(kind: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     return tauri::async_runtime::spawn_blocking(move || crate::macos_permissions::ensure(&kind))
-        .await.map_err(|e| e.to_string())?;
+        .await
+        .map_err(|e| e.to_string())?;
     #[cfg(not(target_os = "macos"))]
-    { let _ = kind; Ok(()) }
+    {
+        let _ = kind;
+        Ok(())
+    }
 }
 
 #[tauri::command]
@@ -371,7 +375,8 @@ pub fn save_sidecar(path: String, doc: sidecar::SidecarDoc) -> bool {
 #[tauri::command]
 pub async fn copy_image(path: String) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || copy_image_blocking(&path))
-        .await.map_err(|e| e.to_string())?
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 fn copy_image_blocking(path: &str) -> Result<bool, String> {
@@ -395,19 +400,23 @@ fn copy_image_blocking(path: &str) -> Result<bool, String> {
 }
 
 pub(crate) fn in_flatpak() -> bool {
-    std::env::var_os("FLATPAK_ID").is_some() || Path::new("/.flatpak-info").exists()
+    wondershot_core::paths::in_flatpak()
 }
 
 #[cfg(target_os = "linux")]
 fn is_kde_desktop() -> bool {
-    ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .filter_map(|value| value.into_string().ok())
-        .any(|value| {
-            let value = value.to_ascii_lowercase();
-            value.contains("kde") || value.contains("plasma")
-        })
+    [
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_DESKTOP",
+        "DESKTOP_SESSION",
+    ]
+    .into_iter()
+    .filter_map(std::env::var_os)
+    .filter_map(|value| value.into_string().ok())
+    .any(|value| {
+        let value = value.to_ascii_lowercase();
+        value.contains("kde") || value.contains("plasma")
+    })
 }
 
 #[derive(serde::Serialize)]
@@ -501,13 +510,19 @@ async fn do_capture(
             return Ok(None);
         }
         Ok(PlatformCaptureResult::Cancelled) => {
-            if main_was_visible.as_ref().is_some_and(|(_, visible)| *visible) {
+            if main_was_visible
+                .as_ref()
+                .is_some_and(|(_, visible)| *visible)
+            {
                 restore_main_window(app);
             }
             return Ok(None);
         }
         Err(error) => {
-            if main_was_visible.as_ref().is_some_and(|(_, visible)| *visible) {
+            if main_was_visible
+                .as_ref()
+                .is_some_and(|(_, visible)| *visible)
+            {
                 restore_main_window(app);
             }
             return Err(error);
@@ -607,8 +622,11 @@ async fn run_selector(
         .await
         .map_err(|e| format!("could not start Wondershot selector: {e}"))?;
     if !output.stderr.is_empty() {
-        logging::log(format!("selector {}: {}", session.operation_id,
-            String::from_utf8_lossy(&output.stderr).trim()));
+        logging::log(format!(
+            "selector {}: {}",
+            session.operation_id,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
     if !output.status.success() {
         return Err(format!(
@@ -724,12 +742,22 @@ fn freeze_linux_workspace(
     session_dir: &Path,
 ) -> Result<Vec<capture::FrozenDisplay>, String> {
     let image = image::open(workspace_frame).map_err(|error| error.to_string())?;
-    let monitors = app.available_monitors().map_err(|error| error.to_string())?;
+    let monitors = app
+        .available_monitors()
+        .map_err(|error| error.to_string())?;
     if monitors.is_empty() {
         return Err("the compositor reported no displays".into());
     }
-    let min_x = monitors.iter().map(|monitor| monitor.position().x).min().unwrap_or(0);
-    let min_y = monitors.iter().map(|monitor| monitor.position().y).min().unwrap_or(0);
+    let min_x = monitors
+        .iter()
+        .map(|monitor| monitor.position().x)
+        .min()
+        .unwrap_or(0);
+    let min_y = monitors
+        .iter()
+        .map(|monitor| monitor.position().y)
+        .min()
+        .unwrap_or(0);
     let max_x = monitors
         .iter()
         .map(|monitor| monitor.position().x as i64 + monitor.size().width as i64)
@@ -756,7 +784,9 @@ fn freeze_linux_workspace(
             let width = width.min(image.width().saturating_sub(x));
             let height = height.min(image.height().saturating_sub(y));
             if width == 0 || height == 0 {
-                return Err("workspace screenshot does not match compositor display geometry".into());
+                return Err(
+                    "workspace screenshot does not match compositor display geometry".into(),
+                );
             }
             let frame_path = session_dir.join(format!("linux-display-{index}.png"));
             image
@@ -797,8 +827,9 @@ async fn platform_capture(
     let result = if mode == capture::CaptureMode::Fullscreen {
         let capture_out = out.clone();
         tokio::task::spawn_blocking(move || {
-            capture::windows::capture_once(mode, &capture_out, cursor)
-                .map(|_| PlatformCaptureResult::Captured(capture_out.to_string_lossy().into_owned()))
+            capture::windows::capture_once(mode, &capture_out, cursor).map(|_| {
+                PlatformCaptureResult::Captured(capture_out.to_string_lossy().into_owned())
+            })
         })
         .await
         .map_err(|err| format!("Windows capture task failed: {err}"))
@@ -824,18 +855,26 @@ async fn platform_capture(
                         height,
                         ..
                     }) => crop_frozen_region(&displays, &display_id, (x, y, width, height), &out)
-                        .map(|_| PlatformCaptureResult::Captured(out.to_string_lossy().into_owned())),
+                        .map(|_| {
+                            PlatformCaptureResult::Captured(out.to_string_lossy().into_owned())
+                        }),
                     Ok(wondershot_selector::SelectionResult::Window { window_id }) => {
                         let capture_out = out.clone();
                         tokio::task::spawn_blocking(move || {
                             capture::windows::capture_window_by_id(&window_id, &capture_out, cursor)
-                                .map(|_| PlatformCaptureResult::Captured(capture_out.to_string_lossy().into_owned()))
+                                .map(|_| {
+                                    PlatformCaptureResult::Captured(
+                                        capture_out.to_string_lossy().into_owned(),
+                                    )
+                                })
                         })
                         .await
                         .map_err(|err| format!("Windows window capture task failed: {err}"))
                         .and_then(|result| result)
                     }
-                    Ok(wondershot_selector::SelectionResult::Cancelled) => Ok(PlatformCaptureResult::Cancelled),
+                    Ok(wondershot_selector::SelectionResult::Cancelled) => {
+                        Ok(PlatformCaptureResult::Cancelled)
+                    }
                     Err(error) => Err(error),
                 }
             }
@@ -886,7 +925,10 @@ async fn platform_capture(
             .await
             .map_err(|err| format!("macOS freeze task failed: {err}"))
             .and_then(|result| result);
-    logging::log(format!("capture {operation_id}: desktop freeze {}ms", picker_started.elapsed().as_millis()));
+    logging::log(format!(
+        "capture {operation_id}: desktop freeze {}ms",
+        picker_started.elapsed().as_millis()
+    ));
     let result = match frozen {
         Ok(displays) => {
             let mut session = selector_session(operation_id, mode, &displays);
@@ -899,29 +941,38 @@ async fn platform_capture(
                     width,
                     height,
                     action,
-                }) => {
-                    finish_confirmed_region(
-                        &displays,
-                        &display_id,
-                        (x, y, width, height),
-                        &out,
-                        match action {
-                            wondershot_selector::SelectionAction::Capture => CaptureActionBarResult::Capture,
-                            wondershot_selector::SelectionAction::Record => CaptureActionBarResult::Record,
-                        },
-                    )
-                }
+                }) => finish_confirmed_region(
+                    &displays,
+                    &display_id,
+                    (x, y, width, height),
+                    &out,
+                    match action {
+                        wondershot_selector::SelectionAction::Capture => {
+                            CaptureActionBarResult::Capture
+                        }
+                        wondershot_selector::SelectionAction::Record => {
+                            CaptureActionBarResult::Record
+                        }
+                    },
+                ),
                 Ok(wondershot_selector::SelectionResult::Window { window_id }) => {
                     let capture_out = out.clone();
                     tokio::task::spawn_blocking(move || {
-                        capture::macos::capture_window_by_id(&window_id, &capture_out, cursor)
-                            .map(|_| PlatformCaptureResult::Captured(capture_out.to_string_lossy().into_owned()))
+                        capture::macos::capture_window_by_id(&window_id, &capture_out, cursor).map(
+                            |_| {
+                                PlatformCaptureResult::Captured(
+                                    capture_out.to_string_lossy().into_owned(),
+                                )
+                            },
+                        )
                     })
                     .await
                     .map_err(|err| format!("macOS window capture task failed: {err}"))
                     .and_then(|result| result)
                 }
-                Ok(wondershot_selector::SelectionResult::Cancelled) => Ok(PlatformCaptureResult::Cancelled),
+                Ok(wondershot_selector::SelectionResult::Cancelled) => {
+                    Ok(PlatformCaptureResult::Cancelled)
+                }
                 Err(error) => Err(error),
             }
         }
@@ -954,9 +1005,9 @@ async fn platform_capture(
     if mode != capture::CaptureMode::Region {
         let interactive = mode == capture::CaptureMode::Window;
         let result = match capture::portal::screenshot(interactive).await {
-            Some(path) if path.parent() == Some(Path::new(library_dir)) => {
-                Ok(PlatformCaptureResult::Captured(path.to_string_lossy().into_owned()))
-            }
+            Some(path) if path.parent() == Some(Path::new(library_dir)) => Ok(
+                PlatformCaptureResult::Captured(path.to_string_lossy().into_owned()),
+            ),
             Some(path) => match std::fs::rename(&path, out)
                 .or_else(|_| std::fs::copy(&path, out).map(|_| ()))
             {
@@ -1008,19 +1059,23 @@ async fn platform_capture(
                     width,
                     height,
                     action,
-                }) => {
-                    finish_confirmed_region(
-                        &displays,
-                        &display_id,
-                        (x, y, width, height),
-                        out,
-                        match action {
-                            wondershot_selector::SelectionAction::Capture => CaptureActionBarResult::Capture,
-                            wondershot_selector::SelectionAction::Record => CaptureActionBarResult::Record,
-                        },
-                    )
+                }) => finish_confirmed_region(
+                    &displays,
+                    &display_id,
+                    (x, y, width, height),
+                    out,
+                    match action {
+                        wondershot_selector::SelectionAction::Capture => {
+                            CaptureActionBarResult::Capture
+                        }
+                        wondershot_selector::SelectionAction::Record => {
+                            CaptureActionBarResult::Record
+                        }
+                    },
+                ),
+                Ok(wondershot_selector::SelectionResult::Cancelled) => {
+                    Ok(PlatformCaptureResult::Cancelled)
                 }
-                Ok(wondershot_selector::SelectionResult::Cancelled) => Ok(PlatformCaptureResult::Cancelled),
                 Ok(wondershot_selector::SelectionResult::Window { .. }) => {
                     Err("Linux region selector returned a window".into())
                 }
@@ -1217,7 +1272,10 @@ fn macos_native_capture_picker_blocking(app: tauri::AppHandle) -> Result<Option<
 
     let captured = (|| -> Result<_, String> {
         std::fs::create_dir_all(&s.library_dir).map_err(|e| e.to_string())?;
-        let out = paths::unique_path(Path::new(&s.library_dir), &paths::timestamp_name("Screenshot"));
+        let out = paths::unique_path(
+            Path::new(&s.library_dir),
+            &paths::timestamp_name("Screenshot"),
+        );
         if let Some(window_id) = choice.window_id {
             if let Err(e) = capture::macos::capture_window_to(&out, window_id) {
                 logging::log(format!("macOS window capture fallback: {e}"));
@@ -1914,7 +1972,9 @@ pub async fn stop_recording(app: tauri::AppHandle) -> Result<(), String> {
             rec.stop();
         }
         Ok(())
-    }).await.map_err(|e| e.to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Pause the active recording (drops frames until resumed).
@@ -1927,7 +1987,9 @@ pub async fn pause_recording(app: tauri::AppHandle) -> Result<(), String> {
             rec.pause();
         }
         Ok(())
-    }).await.map_err(|e| e.to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Resume a paused recording.
@@ -1940,7 +2002,9 @@ pub async fn resume_recording(app: tauri::AppHandle) -> Result<(), String> {
             rec.resume();
         }
         Ok(())
-    }).await.map_err(|e| e.to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // --- video: ffmpeg-driven operations (M5 T2) -------------------------------
@@ -2099,6 +2163,23 @@ pub async fn grab_frame(path: String, position: f64) -> Result<String, String> {
 /// the source ext only when it is already an mp4/m4v/mov container; otherwise
 /// it is forced to `.mp4`. Output name is `<stem>-redacted.<coerced-ext>`.
 #[tauri::command]
+pub fn migrate_video_draft(
+    path: String,
+    mut draft: wondershot_core::video::DraftDocument,
+    only_if_missing: bool,
+) -> Result<(), String> {
+    if only_if_missing && draft.redactions.is_empty() {
+        return Ok(());
+    }
+    let path = Path::new(&path);
+    if !library::from_path(path).is_some_and(|file| file.kind == library::CaptureKind::Video) {
+        return Err("The video for this draft is unavailable".into());
+    }
+    draft.version = 1;
+    wondershot_core::video::save_draft(path, &draft, only_if_missing)
+}
+
+#[tauri::command]
 pub async fn apply_blur(
     path: String,
     redactions: Vec<video::Redaction>,
@@ -2157,7 +2238,10 @@ pub async fn cut_video(path: String, start: f64, end: f64) -> Result<String, Str
         return Err("select a valid section to remove".into());
     }
     let (library_dir, rendering) = library_and_rendering();
-    let stem = Path::new(&path).file_stem().ok_or("missing video filename")?.to_string_lossy();
+    let stem = Path::new(&path)
+        .file_stem()
+        .ok_or("missing video filename")?
+        .to_string_lossy();
     let out_name = format!("{stem}-cut.mp4");
     let tmp = rendering.join(&out_name);
     let args = video::build_cut_args(&path, start, end, &tmp.to_string_lossy());
@@ -2286,9 +2370,19 @@ pub fn install_desktop() -> Result<(), String> {
 pub async fn pick_import_files() -> Result<Vec<String>, String> {
     Ok(rfd::AsyncFileDialog::new()
         .set_title("Import images or videos")
-        .add_filter("Images and videos", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "mp4", "mkv", "webm", "mov", "avi", "m4v"])
-        .pick_files().await.unwrap_or_default().into_iter()
-        .map(|file| file.path().to_string_lossy().into_owned()).collect())
+        .add_filter(
+            "Images and videos",
+            &[
+                "png", "jpg", "jpeg", "webp", "bmp", "gif", "mp4", "mkv", "webm", "mov", "avi",
+                "m4v",
+            ],
+        )
+        .pick_files()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|file| file.path().to_string_lossy().into_owned())
+        .collect())
 }
 
 /// Copy originals intact. Containers unsupported by the player also get a
@@ -2307,10 +2401,15 @@ pub async fn import_files(paths: Vec<String>) -> Result<Vec<String>, String> {
         let library = library_dir.clone();
         let copied = tauri::async_runtime::spawn_blocking(move || {
             wondershot_core::library::import_file(Path::new(&path), &library)
-        }).await.map_err(|e| e.to_string())??;
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         let copied = copied.to_string_lossy().into_owned();
         if matches!(ext_of(&copied).as_str(), "mkv" | "avi" | "webm") {
-            let name = format!("{}-editable.mp4", Path::new(&copied).file_stem().unwrap().to_string_lossy());
+            let name = format!(
+                "{}-editable.mp4",
+                Path::new(&copied).file_stem().unwrap().to_string_lossy()
+            );
             let tmp = rendering.join(&name);
             let args = video::build_import_args(&copied, &tmp.to_string_lossy());
             out.push(run_ffmpeg_to_library(&args, &tmp, &library_dir, &name).await?);
@@ -2514,18 +2613,11 @@ pub async fn graph_connect_interactive(
     router: tauri::State<'_, AuthRouter>,
     client_id: String,
 ) -> Result<String, String> {
-    let cid = if client_id.trim().is_empty() {
-        graph::DEFAULT_CLIENT_ID.to_string()
-    } else {
-        client_id.trim().to_string()
-    };
-    let (verifier, challenge) = graph::pkce();
-    let state = uuid_state();
-    let url = graph::authorize_url(&cid, &challenge, &state);
+    let auth = graph::InteractiveAuth::begin(&client_id);
 
     // Subscribe BEFORE opening the browser so a fast redirect can't be missed.
     let mut rx = router.0.subscribe();
-    open_target(&url)?;
+    open_target(auth.authorize_url())?;
 
     // Await OUR callback (matching state), bounded so an abandoned browser
     // sign-in can't hang the command forever.
@@ -2535,9 +2627,8 @@ pub async fn graph_connect_interactive(
                 .recv()
                 .await
                 .map_err(|_| "sign-in channel closed".to_string())?;
-            match graph::parse_callback(&cb) {
-                Ok((code, got)) if got == state => return Ok(code),
-                Ok(_) => continue, // stale callback from an older attempt
+            match auth.accept_callback(&cb) {
+                Ok(_) => return Ok(cb),
                 Err(e) if cb.contains("error=") => return Err(e),
                 Err(_) => continue,
             }
@@ -2546,28 +2637,9 @@ pub async fn graph_connect_interactive(
     .await
     .map_err(|_| "sign-in timed out waiting for the browser redirect".to_string())??;
 
-    let cid2 = cid.clone();
-    let tokens = tauri::async_runtime::spawn_blocking(move || {
-        graph::exchange_code(&cid2, &callback, &verifier)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    let token = tokens
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let account = tauri::async_runtime::spawn_blocking(move || graph::whoami(&token))
+    tauri::async_runtime::spawn_blocking(move || auth.complete(&callback))
         .await
         .map_err(|e| e.to_string())?
-        .unwrap_or_else(|_| "connected".into());
-    graph::save_tokens(&tokens, &cid, &account)?;
-    Ok(account)
-}
-
-/// CSRF state — random urlsafe via the PKCE helper's RNG path.
-fn uuid_state() -> String {
-    graph::pkce().0.chars().take(32).collect()
 }
 
 // --- (device-code OAuth, kept as the fallback path) --------------------------
@@ -2586,11 +2658,7 @@ pub fn graph_status() -> serde_json::Value {
 /// and the device_code + interval the frontend polls with.
 #[tauri::command]
 pub fn graph_connect_start(client_id: String) -> Result<serde_json::Value, String> {
-    let cid = if client_id.trim().is_empty() {
-        graph::DEFAULT_CLIENT_ID.to_string()
-    } else {
-        client_id.trim().to_string()
-    };
+    let cid = graph::configured_client_id(&client_id);
     let dc = graph::request_device_code(&cid)?;
     Ok(serde_json::json!({
         "client_id": cid,
@@ -2632,14 +2700,12 @@ pub fn graph_disconnect() -> Result<(), String> {
 
 #[tauri::command]
 pub fn graph_sites_search(query: String) -> Result<Vec<serde_json::Value>, String> {
-    let token = graph::ensure_access_token()?;
-    graph::sites_search(&token, &query)
+    graph::discover_sites(&query)
 }
 
 #[tauri::command]
 pub fn graph_site_drives(site_id: String) -> Result<Vec<serde_json::Value>, String> {
-    let token = graph::ensure_access_token()?;
-    graph::site_drives(&token, &site_id)
+    graph::discover_site_drives(&site_id)
 }
 
 // --- AI endpoint connectivity test (Settings → AI → Test) ------------------
@@ -2652,34 +2718,7 @@ pub fn test_ai_endpoint(
     model: String,
     api_key: String,
 ) -> Result<String, String> {
-    let base = endpoint.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return Err("No endpoint set".into());
-    }
-    let url = if base.ends_with("/v1") {
-        format!("{base}/models")
-    } else {
-        format!("{base}/v1/models")
-    };
-    let mut req = ureq::get(&url).timeout(std::time::Duration::from_secs(15));
-    if !api_key.trim().is_empty() {
-        req = req.set("Authorization", &format!("Bearer {}", api_key.trim()));
-    }
-    match req.call() {
-        Ok(resp) => {
-            let m = model.trim();
-            let suffix = if m.is_empty() {
-                String::new()
-            } else {
-                format!(" · model “{m}” will be used")
-            };
-            Ok(format!("Connected (HTTP {}){suffix}", resp.status()))
-        }
-        Err(ureq::Error::Status(code, _)) => Err(format!(
-            "Endpoint reachable but returned HTTP {code} (check API key/model)"
-        )),
-        Err(e) => Err(format!("Could not reach endpoint: {e}")),
-    }
+    wondershot_core::ai::test_endpoint(&endpoint, &model, &api_key)
 }
 
 /// Start the platform's capture picker directly from the header or global
@@ -2713,13 +2752,8 @@ pub async fn show_capture_window(
     {
         use tauri::Emitter;
 
-        if let Some(outcome) = do_capture(
-            capture::CaptureMode::Region,
-            &app,
-            _watch.inner(),
-            true,
-        )
-        .await?
+        if let Some(outcome) =
+            do_capture(capture::CaptureMode::Region, &app, _watch.inner(), true).await?
         {
             app.emit("capture://completed", &outcome)
                 .map_err(|error| error.to_string())?;
@@ -2743,7 +2777,9 @@ pub fn copy_files(paths: Vec<String>) -> Result<bool, String> {
     {
         use clipboard_win::{formats::FileList, Clipboard, Setter};
         let _clipboard = Clipboard::new_attempts(10).map_err(|e| e.to_string())?;
-        FileList.write_clipboard(&paths).map_err(|e| e.to_string())?;
+        FileList
+            .write_clipboard(&paths)
+            .map_err(|e| e.to_string())?;
         return Ok(true);
     }
 
@@ -2813,8 +2849,7 @@ fn run_windows_capture_picker(app: tauri::AppHandle) -> Result<(), String> {
                 logging::log(format!(
                     "Windows window capture failed, falling back to desktop crop: {window_error}"
                 ));
-                let desktop =
-                    capture::native::capture_rgba_with_cursor(settings.capture_cursor)?;
+                let desktop = capture::native::capture_rgba_with_cursor(settings.capture_cursor)?;
                 crop_capture_image(desktop, choice.rect)
             })?;
             image.save(&out).map_err(|error| error.to_string())?;
@@ -3005,82 +3040,19 @@ pub async fn share_capture(path: String) -> Result<serde_json::Value, String> {
 
 // --- u2net model download (first Remove BG) ---------------------------------
 
-/// Where the model comes from + what it must hash to (same source the
-/// Flatpak used to bundle; rembg's canonical release asset).
-const U2NET_URL: &str = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx";
-const U2NET_SHA256: &str = "8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491";
-
-/// Download u2net (~168 MB) to `~/.cache/wondershot/u2net.onnx`, emitting
-/// `bg-model://progress` (0–100) along the way. sha256-verified, atomic
-/// rename — a torn download can never be mistaken for the model. No-op if
-/// the model already resolves.
 #[tauri::command]
 pub async fn bg_model_download(app: tauri::AppHandle) -> Result<(), String> {
-    if bgremove::model_available() {
-        return Ok(());
-    }
     tauri::async_runtime::spawn_blocking(move || {
-        use sha2::Digest;
-        use std::io::{Read, Write};
         use tauri::Emitter;
-
-        let dest = bgremove::model_path();
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let tmp = dest.with_extension("onnx.part");
-
-        let resp = ureq::get(U2NET_URL)
-            .timeout(std::time::Duration::from_secs(1800))
-            .call()
-            .map_err(|e| format!("model download failed: {e}"))?;
-        let total: u64 = resp
-            .header("Content-Length")
-            .and_then(|h| h.parse().ok())
-            .unwrap_or(0);
-
-        let mut reader = resp.into_reader();
-        let mut out = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        let mut hasher = sha2::Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
-        let mut done: u64 = 0;
-        let mut last_pct: u64 = 0;
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| format!("model download failed: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
-            hasher.update(&buf[..n]);
-            done += n as u64;
-            if total > 0 {
-                let pct = done * 100 / total;
-                if pct != last_pct {
-                    last_pct = pct;
-                    let _ = app.emit("bg-model://progress", pct);
-                }
-            }
-        }
-        drop(out);
-
-        let got = format!("{:x}", hasher.finalize());
-        if got != U2NET_SHA256 {
-            let _ = std::fs::remove_file(&tmp);
-            return Err("model download corrupted (checksum mismatch) — try again".into());
-        }
-        std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
-        Ok(())
+        bgremove::ensure_model(|pct| {
+            let _ = app.emit("bg-model://progress", pct);
+        })
+        .map(|_| ())
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-/// The exact command a desktop shortcut should run to trigger a capture in
-/// the running app (Settings → Global capture hotkey). The bare name
-/// `wondershot` isn't on PATH for a Flatpak install, and even host installs
-/// want the full path (the Qt dialog showed one).
 #[tauri::command]
 pub fn capture_command() -> String {
     if in_flatpak() {
@@ -3284,6 +3256,4 @@ mod tests {
         assert_eq!(crop.get_pixel(3, 2).0, [5, 3, 0, 255]);
         std::fs::remove_dir_all(dir).unwrap();
     }
-
-
 }

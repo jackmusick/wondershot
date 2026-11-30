@@ -20,6 +20,45 @@ pub struct Redaction {
     pub blur: Option<i64>,
 }
 
+/// An on-disk video blur draft shared by both desktop hosts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DraftDocument {
+    pub version: u32,
+    pub blur: i64,
+    pub redactions: Vec<Redaction>,
+}
+
+pub fn draft_path(video: &std::path::Path) -> std::path::PathBuf {
+    let filename = video.file_name().unwrap_or_default().to_string_lossy();
+    crate::sidecar::sidecar_dir(video).join(format!("{filename}.video-draft"))
+}
+
+pub fn save_draft(
+    video: &std::path::Path,
+    draft: &DraftDocument,
+    only_if_missing: bool,
+) -> Result<(), String> {
+    let target = draft_path(video);
+    if only_if_missing && target.exists() {
+        return Ok(());
+    }
+    let directory = crate::sidecar::sidecar_dir(video);
+    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    let mut temp = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
+    serde_json::to_writer(temp.as_file_mut(), draft).map_err(|error| error.to_string())?;
+    if only_if_missing {
+        match temp.persist_noclobber(target) {
+            Ok(_) => Ok(()),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(error.to_string()),
+        }
+    } else {
+        temp.persist(target)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+}
+
 /// ffmpeg `filter_complex` applying each redaction as a blurred overlay
 /// enabled only inside its time range. Returns `(graph, output_label)`.
 ///
@@ -242,6 +281,30 @@ pub fn trimmed_name(src_name: &str, reencode: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn importing_a_webview_draft_preserves_a_newer_native_draft() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("capture.mp4");
+        let draft = DraftDocument {
+            version: 1,
+            blur: 20,
+            redactions: Vec::new(),
+        };
+        save_draft(&path, &draft, false).unwrap();
+        save_draft(
+            &path,
+            &DraftDocument {
+                blur: 30,
+                ..draft.clone()
+            },
+            true,
+        )
+        .unwrap();
+        let disk: DraftDocument =
+            serde_json::from_slice(&std::fs::read(draft_path(&path)).unwrap()).unwrap();
+        assert_eq!(disk, draft);
+    }
 
     #[test]
     fn single_redaction_graph() {

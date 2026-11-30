@@ -1,3 +1,4 @@
+pub mod ai;
 pub mod bgremove;
 #[cfg(target_os = "linux")]
 pub mod camera;
@@ -11,12 +12,14 @@ pub mod capture;
 pub mod clipboard;
 pub mod editor;
 pub mod ffmpeg;
+pub mod graph;
 pub mod imageops;
 pub mod library;
 pub mod opener;
 pub mod paths;
 pub mod record;
 pub mod settings;
+pub mod share;
 pub mod sidecar;
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub mod camera {

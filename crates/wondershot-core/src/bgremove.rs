@@ -217,6 +217,60 @@ pub fn remove_background(
     Err("background removal runtime not available (build with --features bgremove-onnx)".into())
 }
 
+/// Download the canonical model, verify its hash, and publish it atomically.
+pub fn ensure_model(mut progress: impl FnMut(u64)) -> Result<PathBuf, String> {
+    use sha2::Digest;
+    use std::io::{Read, Write};
+
+    if let Some(path) = resolved_model_path() {
+        return Ok(path);
+    }
+    const URL: &str = "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2net.onnx";
+    const SHA256: &str = "8d10d2f3bb75ae3b6d527c77944fc5e7dcd94b29809d47a739a7a728a912b491";
+    let dest = model_path();
+    let parent = dest.parent().ok_or("The model directory is unavailable")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let response = ureq::get(URL)
+        .timeout(std::time::Duration::from_secs(1800))
+        .call()
+        .map_err(|e| format!("Model download failed: {e}"))?;
+    let total = response
+        .header("Content-Length")
+        .and_then(|size| size.parse::<u64>().ok())
+        .filter(|size| *size > 0);
+    let mut input = response.into_reader();
+    let mut output = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let mut hash = sha2::Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    let mut written = 0u64;
+    let mut last_progress = None;
+    loop {
+        let count = input
+            .read(&mut buffer)
+            .map_err(|e| format!("Model download failed: {e}"))?;
+        if count == 0 {
+            break;
+        }
+        output
+            .write_all(&buffer[..count])
+            .map_err(|e| e.to_string())?;
+        hash.update(&buffer[..count]);
+        written += count as u64;
+        let percent = total.map(|total| (written.saturating_mul(100) / total).min(100));
+        if percent != last_progress {
+            if let Some(percent) = percent {
+                progress(percent);
+            }
+            last_progress = percent;
+        }
+    }
+    if format!("{:x}", hash.finalize()) != SHA256 {
+        return Err("Model download failed its checksum. Try again.".into());
+    }
+    output.persist(&dest).map_err(|e| e.to_string())?;
+    Ok(dest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

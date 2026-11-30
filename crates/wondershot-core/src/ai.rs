@@ -29,6 +29,40 @@ pub fn chat_url(endpoint: &str) -> String {
     }
 }
 
+/// Probe an OpenAI-compatible endpoint's model listing. This deliberately does
+/// not send a chat request, so callers can verify endpoint reachability and
+/// credentials without spending tokens or needing an image.
+pub fn test_endpoint(endpoint: &str, model: &str, api_key: &str) -> Result<String, String> {
+    let base = endpoint.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("No endpoint set".into());
+    }
+    let url = if base.ends_with("/v1") {
+        format!("{base}/models")
+    } else {
+        format!("{base}/v1/models")
+    };
+    let mut req = ureq::get(&url).timeout(std::time::Duration::from_secs(15));
+    if !api_key.trim().is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", api_key.trim()));
+    }
+    match req.call() {
+        Ok(resp) => {
+            let model = model.trim();
+            let suffix = if model.is_empty() {
+                String::new()
+            } else {
+                format!(" · model “{model}” will be used")
+            };
+            Ok(format!("Connected (HTTP {}){suffix}", resp.status()))
+        }
+        Err(ureq::Error::Status(code, _)) => Err(format!(
+            "Endpoint reachable but returned HTTP {code} (check API key/model)"
+        )),
+        Err(error) => Err(format!("Could not reach endpoint: {error}")),
+    }
+}
+
 /// Blocking chat completion; `image_b64` (bare base64 PNG body) becomes a
 /// vision `image_url` part. Returns the assistant message text.
 pub fn chat(
@@ -290,7 +324,7 @@ pub fn parse_tsv(tsv: &str) -> Vec<Word> {
 fn ocr_words(png: &[u8]) -> Vec<Word> {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    let attempts: Vec<Vec<&str>> = if crate::commands::in_flatpak() {
+    let attempts: Vec<Vec<&str>> = if crate::paths::in_flatpak() {
         vec![
             vec!["tesseract", "stdin", "stdout", "tsv"],
             vec![
@@ -702,6 +736,32 @@ mod tests {
             chat_url("https://x.ai/v1/chat/completions"),
             "https://x.ai/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn connection_test_uses_models_endpoint_and_bearer_auth() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let read = stream.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..read]);
+            assert!(request.starts_with("GET /v1/models HTTP/1.1"));
+            assert!(request.contains("Authorization: Bearer secret"));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap();
+        });
+
+        assert_eq!(
+            test_endpoint(&format!("http://{address}"), "vision-model", "secret").unwrap(),
+            "Connected (HTTP 200) · model \u{201c}vision-model\u{201d} will be used"
+        );
+        server.join().unwrap();
     }
 
     #[test]

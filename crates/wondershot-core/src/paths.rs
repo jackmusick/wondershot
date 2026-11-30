@@ -1,5 +1,10 @@
 use std::path::{Path, PathBuf};
 
+/// The host configuration and command paths differ inside the Flatpak.
+pub fn in_flatpak() -> bool {
+    std::env::var_os("FLATPAK_ID").is_some() || Path::new("/.flatpak-info").exists()
+}
+
 /// `<prefix>_%Y%m%d_%H%M%S.png` in local time (matches Python strftime).
 pub fn timestamp_name(prefix: &str) -> String {
     let now = chrono::Local::now();

@@ -60,6 +60,10 @@ pub fn related_files(image_path: &Path) -> Vec<PathBuf> {
     if sp.exists() {
         out.push(sp);
     }
+    let video = crate::video::draft_path(image_path);
+    if video.is_file() {
+        out.push(video);
+    }
     let name = image_path
         .file_name()
         .unwrap_or_default()
