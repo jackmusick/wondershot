@@ -63,7 +63,9 @@ def stage(output=STAGE, companion_tools=False):
             tools.append(copy(source.with_name(name), name))
     (output / 'FFMPEG-LICENSE.txt').write_text(run(str(source), '-L') + '\n')
     for binary in tools:
-        subprocess.run([str(binary), '-version'], check=True, stdout=subprocess.DEVNULL)
+        # ffplay can wait for a macOS GUI session even with -version in CI.
+        if binary.name != 'ffplay':
+            subprocess.run([str(binary), '-version'], check=True, stdout=subprocess.DEVNULL, timeout=30)
     print(f'Staged {", ".join(tool.name for tool in tools)} with {len(copied) - len(tools)} relocatable libraries')
 
 if __name__ == '__main__':

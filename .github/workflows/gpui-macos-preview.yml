@@ -41,9 +41,23 @@ jobs:
           rustup toolchain install 1.95.0 --profile minimal
           brew list ffmpeg >/dev/null 2>&1 || brew install ffmpeg
           xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Restore compiled app
+        id: compiled-app
+        uses: actions/cache/restore@v4
+        with:
+          path: crates/wondershot-gpui/target/release/wondershot-gpui
+          key: gpui-preview-xcode26.3-rust1.95-${{ matrix.arch }}-${{ hashFiles('crates/wondershot-gpui/Cargo.*', 'crates/wondershot-gpui/src/**', 'crates/wondershot-gpui/assets/**', 'crates/wondershot-core/**', 'crates/wondershot-selector/**', 'src-tauri/icons/**') }}
       - name: Build GPUI
+        if: steps.compiled-app.outputs.cache-hit != 'true'
         run: cargo +1.95.0 build --release --locked --features macos-preview --manifest-path crates/wondershot-gpui/Cargo.toml
+      - name: Save compiled app
+        if: steps.compiled-app.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: crates/wondershot-gpui/target/release/wondershot-gpui
+          key: ${{ steps.compiled-app.outputs.cache-primary-key }}
       - name: Package and verify disk image
+        timeout-minutes: 6
         run: |
           bash packaging/gpui/build-macos.sh \
             crates/wondershot-gpui/target/release/wondershot-gpui \

@@ -55,6 +55,7 @@ hdiutil detach "$mount_dir" -quiet
 installed="$scratch/Installed.app"
 codesign --verify --strict --deep "$installed"
 "$installed/Contents/MacOS/wondershot-gpui" --self-check
-for tool in ffmpeg ffprobe ffplay; do
+for tool in ffmpeg ffprobe; do
     "$installed/Contents/Resources/$tool" -version > /dev/null
 done
+codesign --verify --strict "$installed/Contents/Resources/ffplay"
