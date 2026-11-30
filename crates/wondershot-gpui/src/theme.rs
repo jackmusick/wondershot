@@ -4,6 +4,7 @@ use gpui::{prelude::*, *};
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub canvas: u32,
+    pub canvas_shadow: u32,
     pub paper: u32,
     pub toolbar: u32,
     pub shelf: u32,
@@ -24,6 +25,7 @@ pub struct Theme {
 impl Theme {
     pub const DARK: Self = Self {
         canvas: 0x121920,
+        canvas_shadow: 0x070c1480,
         paper: 0x222b34,
         toolbar: 0x28323d,
         shelf: 0x1b242d,
@@ -42,6 +44,7 @@ impl Theme {
     };
     pub const LIGHT: Self = Self {
         canvas: 0xf7f9fa,
+        canvas_shadow: 0x16253438,
         paper: 0xffffff,
         toolbar: 0xffffff,
         shelf: 0xeef2f3,

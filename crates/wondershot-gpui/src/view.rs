@@ -238,7 +238,7 @@ impl Gallery {
             .min_w(px(20.))
             .h_full()
             .px_0()
-            .border_0()
+            .border_color(transparent_black())
             .rounded(px(0.))
             .bg(rgb(theme.selection))
             .aria_label("Capture and recording modes")
@@ -366,6 +366,7 @@ impl Gallery {
     }
 
     fn canvas(&self, cx: &Context<Self>) -> Div {
+        let canvas_shadow = rgba(self.theme.canvas_shadow);
         let surface = div()
             .flex_1()
             .min_w(px(0.))
@@ -494,7 +495,7 @@ impl Gallery {
                             Corners::default(),
                             &[BoxShadow {
                                 inset: false,
-                                color: rgba(0x070c1480).into(),
+                                color: canvas_shadow.into(),
                                 offset: point(px(0.), px(8.)),
                                 blur_radius: px(20.),
                                 spread_radius: px(1.),
