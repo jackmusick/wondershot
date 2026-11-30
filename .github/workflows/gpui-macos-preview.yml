@@ -9,7 +9,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: gpui-macos-preview-${{ github.ref }}
+  group: gpui-macos-preview-${{ github.sha }}
   cancel-in-progress: true
 
 jobs:
