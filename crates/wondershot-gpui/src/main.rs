@@ -213,14 +213,25 @@ fn install_macos_menu(main: WindowHandle<app::Gallery>, cx: &mut App) {
         KeyBinding::new("cmd-q", QuitWonderShot, None),
     ]);
     cx.on_action(move |_: &OpenSettings, cx| {
-        let _ = main.update(cx, |app, window, cx| {
-            window.activate_window();
-            app.command(app::Command::Settings, window, cx);
+        // Menu actions also bubble here while the active window is borrowed by
+        // GPUI's dispatcher. Updating that window synchronously fails. Wait
+        // until dispatch has returned before updating its root entity.
+        cx.defer(move |cx| {
+            if let Err(error) = main.update(cx, |app, window, cx| {
+                window.activate_window();
+                app.command(app::Command::Settings, window, cx);
+            }) {
+                eprintln!("Could not open Wondershot settings: {error}");
+            }
         });
     });
     cx.on_action(move |_: &QuitWonderShot, cx| {
-        let _ = main.update(cx, |app, window, cx| {
-            app.command(app::Command::Quit, window, cx)
+        cx.defer(move |cx| {
+            if let Err(error) = main.update(cx, |app, window, cx| {
+                app.command(app::Command::Quit, window, cx)
+            }) {
+                eprintln!("Could not quit Wondershot: {error}");
+            }
         });
     });
     cx.set_menus(vec![Menu::new("WonderShot").items([
