@@ -765,7 +765,9 @@ fn valid_point(point: Point) -> bool {
 }
 
 fn normalized_rect(points: &[Point]) -> Option<Rect> {
-    let [a, b, ..] = points else { return None };
+    let (Some(a), Some(b)) = (points.first(), points.last()) else {
+        return None;
+    };
     if !valid_point(*a) || !valid_point(*b) {
         return None;
     }
@@ -792,7 +794,7 @@ fn item_for(
             );
         }
         Tool::Arrow | Tool::Line => {
-            let [p1, p2, ..] = points else {
+            let (Some(p1), Some(p2)) = (points.first(), points.last()) else {
                 return Ok(None);
             };
             if !valid_point(*p1) || !valid_point(*p2) || distance(*p1, *p2) <= f64::EPSILON {
@@ -2078,6 +2080,48 @@ mod tests {
     }
 
     #[test]
+    fn dragged_shapes_use_the_final_pointer_sample() {
+        let points = [[5., 5.], [5.2, 5.1], [12., 10.], [70., 50.]];
+        for tool in [
+            Tool::Box,
+            Tool::Ellipse,
+            Tool::Highlight,
+            Tool::Pixelate,
+            Tool::Blur,
+        ] {
+            let item = item_for(tool, &points, &EditStyle::default(), &[])
+                .unwrap()
+                .unwrap();
+            let rect = match item {
+                Item::Rect { rect, .. }
+                | Item::Ellipse { rect, .. }
+                | Item::Highlight { rect, .. }
+                | Item::Pixelate { rect, .. }
+                | Item::Blur { rect, .. } => rect,
+                _ => panic!("rectangle expected"),
+            };
+            assert_eq!(rect, [5., 5., 65., 45.], "{tool:?}");
+        }
+        for tool in [Tool::Line, Tool::Arrow] {
+            let item = item_for(tool, &points, &EditStyle::default(), &[])
+                .unwrap()
+                .unwrap();
+            match item {
+                Item::Line { p1, p2, .. } | Item::Arrow { p1, p2, .. } => {
+                    assert_eq!(p1, points[0]);
+                    assert_eq!(p2, points[3]);
+                }
+                _ => panic!("line expected"),
+            }
+        }
+        // Freehand retains every sample rather than reducing a drawn path.
+        let item = item_for(Tool::Pen, &points, &EditStyle::default(), &[])
+            .unwrap()
+            .unwrap();
+        assert!(matches!(item, Item::Freehand { points: path, .. } if path == points));
+    }
+
+    #[test]
     fn screenshot_blur_changes_saved_pixels_and_survives_reopening_and_undo() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("blur.png");
@@ -2088,7 +2132,11 @@ mod tests {
         original.save(&path).unwrap();
         let mut document = Document::open(&path).unwrap();
         document
-            .add_annotation(Tool::Blur, &[[20., 20.], [90., 80.]], &EditStyle::default())
+            .add_annotation(
+                Tool::Blur,
+                &[[20., 20.], [20.2, 20.1], [40., 35.], [90., 80.]],
+                &EditStyle::default(),
+            )
             .unwrap();
         document.autosave_atomic().unwrap();
         let saved = load_rgba(&path).unwrap();
