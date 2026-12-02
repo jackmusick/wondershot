@@ -487,7 +487,7 @@ impl CaptureService {
                     capture_cursor,
                     capture_action_bar_enabled(target),
                 )?;
-                let Some(selected) = selected else {
+                let Some((selected, _session)) = selected else {
                     return Ok(CaptureResult::Cancelled);
                 };
                 match selected {
@@ -535,7 +535,7 @@ impl CaptureService {
                     capture_cursor,
                     capture_action_bar_enabled(target),
                 )?;
-                let Some(selected) = selected else {
+                let Some((selected, _session)) = selected else {
                     return Ok(CaptureResult::Cancelled);
                 };
                 match selected {
@@ -633,24 +633,22 @@ impl CaptureService {
         target: CaptureTarget,
         capture_cursor: bool,
         action_bar: bool,
-    ) -> Result<Option<SelectorChoice>, CaptureError> {
+    ) -> Result<Option<(SelectorChoice, tempfile::TempDir)>, CaptureError> {
         let session_dir = self.selection_dir();
-        let result = (|| {
+        select_in_session(&session_dir, |session_dir| {
             let displays = {
                 #[cfg(target_os = "windows")]
                 {
-                    capture::windows::freeze_displays(&session_dir, capture_cursor)
+                    capture::windows::freeze_displays(session_dir, capture_cursor)
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    capture::macos::freeze_displays(&session_dir, capture_cursor)
+                    capture::macos::freeze_displays(session_dir, capture_cursor)
                 }
             }
             .map_err(CaptureError::from)?;
-            run_selector(&session_dir, target, &displays, action_bar)
-        })();
-        let _ = std::fs::remove_dir_all(session_dir);
-        result
+            run_selector(session_dir, target, &displays, action_bar)
+        })
     }
 
     /// Choose one recording rectangle before a countdown starts. Passing the
@@ -674,7 +672,7 @@ impl CaptureService {
             };
             return self
                 .select_windows_or_macos(target, capture_cursor, false)?
-                .map(|choice| choice.screen_rect())
+                .map(|(choice, _session)| choice.screen_rect())
                 .transpose();
         }
 
@@ -898,6 +896,21 @@ enum SelectorChoice {
         window_id: String,
         rect: ScreenRect,
     },
+}
+
+// The caller must retain the session until it has consumed the frozen frames.
+// Returning only the choice and deleting its directory makes region crops fail
+// after an otherwise successful selection on macOS and Windows.
+fn select_in_session(
+    directory: &Path,
+    select: impl FnOnce(&Path) -> Result<Option<SelectorChoice>, CaptureError>,
+) -> Result<Option<(SelectorChoice, tempfile::TempDir)>, CaptureError> {
+    let parent = directory
+        .parent()
+        .ok_or_else(|| CaptureError("Invalid selector directory".into()))?;
+    std::fs::create_dir_all(parent).map_err(io_error)?;
+    let session = tempfile::TempDir::new_in(parent).map_err(io_error)?;
+    Ok(select(session.path())?.map(|choice| (choice, session)))
 }
 
 impl SelectorChoice {
@@ -1484,6 +1497,60 @@ mod tests {
         assert_eq!(crop.get_pixel(1, 0).0, [44, 55, 66, 255]);
         let source_again = image::open(source).unwrap();
         assert_eq!((source_again.width(), source_again.height()), (4, 3));
+    }
+
+    #[test]
+    fn selector_session_keeps_frames_until_the_confirmed_crop_is_saved() {
+        let directory = tempfile::tempdir().unwrap();
+        let selected = select_in_session(&directory.path().join("selection"), |session| {
+            let source = session.join("display.png");
+            image::RgbaImage::from_pixel(4, 3, image::Rgba([11, 22, 33, 255]))
+                .save(&source)
+                .unwrap();
+            Ok(Some(SelectorChoice::Region {
+                displays: vec![FrozenDisplay {
+                    id: "desktop".into(),
+                    frame_path: source,
+                    x: 0,
+                    y: 0,
+                    pixel_width: 4,
+                    pixel_height: 3,
+                    windows: Vec::new(),
+                }],
+                display_id: "desktop".into(),
+                rect: (1, 1, 2, 2),
+                action: wondershot_selector::SelectionAction::Capture,
+            }))
+        })
+        .unwrap()
+        .unwrap();
+        let (choice, session) = selected;
+        let session_path = session.path().to_path_buf();
+        let SelectorChoice::Region {
+            displays,
+            display_id,
+            rect,
+            ..
+        } = choice
+        else {
+            panic!("region expected")
+        };
+        let output = directory.path().join("capture.png");
+        crop_frozen_region(&displays, &display_id, rect, &output).unwrap();
+        assert_eq!(
+            image::open(&output).unwrap().to_rgba8().get_pixel(0, 0).0,
+            [11, 22, 33, 255]
+        );
+        drop(session);
+        assert!(!session_path.exists());
+        assert!(output.exists());
+
+        assert!(
+            select_in_session(&directory.path().join("cancelled"), |_| Ok(None))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[test]

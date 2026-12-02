@@ -50,6 +50,10 @@ jobs:
       - name: Build GPUI
         if: steps.compiled-app.outputs.cache-hit != 'true'
         run: cargo +1.95.0 build --release --locked --features macos-preview --manifest-path crates/wondershot-gpui/Cargo.toml
+      - name: Test capture and saved-image regressions
+        run: |
+          cargo +1.95.0 test --release --locked --features macos-preview --manifest-path crates/wondershot-gpui/Cargo.toml selector_session_keeps_frames_until_the_confirmed_crop_is_saved
+          cargo +1.95.0 test --release --locked --features macos-preview --manifest-path crates/wondershot-gpui/Cargo.toml mismatched_sidecar_base_uses_saved_image_without_rewriting_metadata
       - name: Save compiled app
         if: steps.compiled-app.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4

@@ -206,6 +206,15 @@ impl Document {
                 ));
             }
         };
+        if base.dimensions() != rendered.dimensions()
+            || (items.is_empty() && !effects.rounded && !effects.fade && base != rendered)
+        {
+            return Ok(Self::flattened(
+                path,
+                rendered,
+                "The annotation base does not match the saved image",
+            ));
+        }
         Ok(Self {
             path: path.to_path_buf(),
             base,
@@ -1804,6 +1813,33 @@ mod tests {
         assert_eq!(reopened.items().len(), 1);
         assert_eq!(reopened.base(), &image());
         assert_eq!(reopened.render_export().unwrap(), load_rgba(&path).unwrap());
+    }
+
+    #[test]
+    fn mismatched_sidecar_base_uses_saved_image_without_rewriting_metadata() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("capture.png");
+        let original = image();
+        original.save(&path).unwrap();
+        let document = Document::open(&path).unwrap();
+        document.autosave_atomic().unwrap();
+        let sidecar_before = fs::read(sidecar::sidecar_path(&path)).unwrap();
+        // Cover both an unrelated image with the same dimensions and a stale
+        // base with different dimensions, as found in older capture libraries.
+        for (width, height) in [(80, 60), (40, 30)] {
+            let stale = RgbaImage::from_pixel(width, height, ImageRgba([10, 20, 30, 255]));
+            stale.save(sidecar::base_path(&path, 0)).unwrap();
+            let reopened = Document::open(&path).unwrap();
+            assert!(reopened.is_flattened_fallback());
+            assert_eq!(reopened.render_preview().unwrap(), original);
+            assert!(reopened.autosave_atomic().is_err());
+            assert_eq!(
+                fs::read(sidecar::sidecar_path(&path)).unwrap(),
+                sidecar_before
+            );
+            assert_eq!(load_rgba(&sidecar::base_path(&path, 0)).unwrap(), stale);
+            assert_eq!(load_rgba(&path).unwrap(), original);
+        }
     }
 
     #[test]
