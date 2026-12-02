@@ -106,6 +106,8 @@ pub struct Document {
     redo: Vec<Snapshot>,
     write_blocked: Option<String>,
     flattened_fallback: bool,
+    recover_metadata: bool,
+    recovery_backup: OnceLock<PathBuf>,
 }
 
 impl Document {
@@ -120,6 +122,8 @@ impl Document {
             redo: Vec::new(),
             write_blocked: None,
             flattened_fallback: false,
+            recover_metadata: false,
+            recovery_backup: OnceLock::new(),
         }
     }
 
@@ -209,11 +213,12 @@ impl Document {
         if base.dimensions() != rendered.dimensions()
             || (items.is_empty() && !effects.rounded && !effects.fade && base != rendered)
         {
-            return Ok(Self::flattened(
-                path,
-                rendered,
-                "The annotation base does not match the saved image",
-            ));
+            // The visible image is authoritative. Preserve the stale editable
+            // data before the first explicit edit rather than disabling tools.
+            let mut document = Self::from_image(path.to_path_buf(), rendered);
+            document.flattened_fallback = true;
+            document.recover_metadata = true;
+            return Ok(document);
         }
         Ok(Self {
             path: path.to_path_buf(),
@@ -225,6 +230,8 @@ impl Document {
             redo: Vec::new(),
             write_blocked: None,
             flattened_fallback: false,
+            recover_metadata: false,
+            recovery_backup: OnceLock::new(),
         })
     }
 
@@ -294,6 +301,158 @@ impl Document {
         let index = self.items.len() - 1;
         self.selection = Some(index);
         Ok(Some(index))
+    }
+
+    pub fn selected_text(&self) -> Option<(usize, String, Point, EditStyle)> {
+        let index = self.selection?;
+        let Item::Text {
+            text,
+            color,
+            family,
+            point_size,
+            bold,
+            text_width,
+            align,
+            transform,
+        } = self.items.get(index)?
+        else {
+            return None;
+        };
+        Some((
+            index,
+            text.clone(),
+            transform.pos,
+            EditStyle {
+                color: color.clone(),
+                family: family.clone(),
+                point_size: *point_size,
+                bold: *bold,
+                text_width: *text_width,
+                align: align.clone(),
+                ..EditStyle::default()
+            },
+        ))
+    }
+
+    pub fn set_text(&mut self, index: usize, value: String) -> bool {
+        if !matches!(self.items.get(index), Some(Item::Text { text, .. }) if *text != value) {
+            return false;
+        }
+        self.push_history();
+        if let Item::Text { text, .. } = &mut self.items[index] {
+            *text = value;
+        }
+        true
+    }
+
+    fn draft_text_item(
+        &self,
+        index: Option<usize>,
+        at: Point,
+        text: &str,
+        style: &EditStyle,
+    ) -> Result<Item, String> {
+        if let Some(index) = index {
+            let mut item = self
+                .items
+                .get(index)
+                .cloned()
+                .ok_or("Text annotation no longer exists")?;
+            let Item::Text { text: value, .. } = &mut item else {
+                return Err("Annotation is not text".into());
+            };
+            *value = text.to_owned();
+            Ok(item)
+        } else {
+            let mut style = style.clone();
+            style.text = if text.is_empty() {
+                "M".into()
+            } else {
+                text.to_owned()
+            };
+            item_for(Tool::Text, &[at], &style, &self.items)?
+                .ok_or("Text position is unavailable".into())
+        }
+    }
+
+    pub fn text_draft_geometry(
+        &self,
+        index: Option<usize>,
+        at: Point,
+        text: &str,
+        cursor: usize,
+        style: &EditStyle,
+    ) -> Result<(Rect, Point, f64), String> {
+        let draft = self.draft_text_item(index, at, text, style)?;
+        let bounds = item_bounds(&draft).ok_or("Text bounds are unavailable")?;
+        let Item::Text {
+            family,
+            point_size,
+            text_width,
+            align,
+            transform,
+            ..
+        } = &draft
+        else {
+            unreachable!()
+        };
+        let font = font_for_family(family);
+        let scale = PxScale::from(*point_size as f32);
+        let prefix = &text[..cursor];
+        let line_index = prefix.chars().filter(|c| *c == '\n').count();
+        let current_line = text.split('\n').nth(line_index).unwrap_or_default();
+        let width = text_line_width(font, scale, current_line);
+        let box_width = if *text_width > 0. {
+            *text_width as f32
+        } else {
+            width
+        };
+        let offset = match align.as_str() {
+            "center" => (box_width - width) / 2.,
+            "right" => box_width - width,
+            _ => 0.,
+        };
+        let line_height = font.as_scaled(scale).height().max(*point_size as f32);
+        let caret = transformed(
+            [
+                f64::from(
+                    offset
+                        + text_line_width(
+                            font,
+                            scale,
+                            prefix.rsplit('\n').next().unwrap_or_default(),
+                        ),
+                ),
+                line_index as f64 * f64::from(line_height),
+            ],
+            transform,
+        );
+        Ok((bounds, caret, f64::from(line_height)))
+    }
+
+    pub fn text_draft_preview(
+        &self,
+        index: Option<usize>,
+        at: Point,
+        text: &str,
+        style: &EditStyle,
+    ) -> Result<(RgbaImage, Rect), String> {
+        let draft = self.draft_text_item(index, at, text, style)?;
+        let bounds = item_bounds(&draft).ok_or("Text bounds are unavailable")?;
+        let mut image = self.base.clone();
+        for (i, item) in self.items.iter().enumerate() {
+            render_item(&mut image, if Some(i) == index { &draft } else { item })?;
+        }
+        if index.is_none() && !text.is_empty() {
+            render_item(&mut image, &draft)?;
+        }
+        if self.effects.rounded {
+            image = imageops::rounded_corners(&image, self.effects.corner_radius.max(0) as u32);
+        }
+        if self.effects.fade {
+            image = imageops::bottom_fade(&image, self.effects.fade_height.max(0) as u32);
+        }
+        Ok((image, bounds))
     }
 
     pub fn select_at(&mut self, point: Point) -> Option<usize> {
@@ -485,6 +644,21 @@ impl Document {
     pub fn autosave_atomic(&self) -> Result<(), String> {
         if let Some(reason) = &self.write_blocked {
             return Err(reason.clone());
+        }
+        if self.recover_metadata && self.recovery_backup.get().is_none() {
+            let directory = sidecar::sidecar_dir(&self.path).join("recovered");
+            fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+            let backup = tempfile::Builder::new()
+                .prefix("annotations-")
+                .tempdir_in(&directory)
+                .map_err(|error| error.to_string())?;
+            for source in
+                std::iter::once(self.path.clone()).chain(sidecar::related_files(&self.path))
+            {
+                let name = source.file_name().ok_or("Missing recovery filename")?;
+                fs::copy(&source, backup.path().join(name)).map_err(|error| error.to_string())?;
+            }
+            let _ = self.recovery_backup.set(backup.keep());
         }
         let base = encode(&self.base, ImageFormat::Png)?;
         let rendered = self.render_export()?;
@@ -1108,15 +1282,26 @@ fn item_bounds(item: &Item) -> Option<Rect> {
         }
         Item::Text {
             text,
+            family,
             point_size,
+            text_width,
             transform,
             ..
-        } => Some([
-            transform.pos[0],
-            transform.pos[1],
-            text.chars().count() as f64 * *point_size as f64 * 0.72,
-            *point_size as f64 * 1.2,
-        ]),
+        } => {
+            let font = font_for_family(family);
+            let scale = PxScale::from(*point_size as f32);
+            let width = text
+                .split('\n')
+                .map(|line| text_line_width(font, scale, line))
+                .fold(1.0_f32, f32::max)
+                .max(*text_width as f32);
+            let height = text.split('\n').count() as f32
+                * font.as_scaled(scale).height().max(*point_size as f32);
+            Some(transformed_rect_bounds(
+                [0., 0., f64::from(width), f64::from(height)],
+                transform,
+            ))
+        }
         Item::Step {
             radius, transform, ..
         } => Some([
@@ -1816,30 +2001,105 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_sidecar_base_uses_saved_image_without_rewriting_metadata() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("capture.png");
-        let original = image();
-        original.save(&path).unwrap();
-        let document = Document::open(&path).unwrap();
-        document.autosave_atomic().unwrap();
-        let sidecar_before = fs::read(sidecar::sidecar_path(&path)).unwrap();
-        // Cover both an unrelated image with the same dimensions and a stale
-        // base with different dimensions, as found in older capture libraries.
+    fn mismatched_sidecar_base_is_archived_before_editing_the_saved_image() {
         for (width, height) in [(80, 60), (40, 30)] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("capture.png");
+            let original = image();
+            original.save(&path).unwrap();
+            Document::open(&path).unwrap().autosave_atomic().unwrap();
+            let sidecar_before = fs::read(sidecar::sidecar_path(&path)).unwrap();
             let stale = RgbaImage::from_pixel(width, height, ImageRgba([10, 20, 30, 255]));
             stale.save(sidecar::base_path(&path, 0)).unwrap();
-            let reopened = Document::open(&path).unwrap();
+            let mut reopened = Document::open(&path).unwrap();
             assert!(reopened.is_flattened_fallback());
+            assert!(reopened.write_block_reason().is_none());
             assert_eq!(reopened.render_preview().unwrap(), original);
-            assert!(reopened.autosave_atomic().is_err());
+            assert_eq!(load_rgba(&sidecar::base_path(&path, 0)).unwrap(), stale);
+            reopened
+                .add_annotation(Tool::Blur, &[[5., 5.], [30., 30.]], &EditStyle::default())
+                .unwrap();
+            reopened.autosave_atomic().unwrap();
+            let backup = reopened.recovery_backup.get().unwrap();
             assert_eq!(
-                fs::read(sidecar::sidecar_path(&path)).unwrap(),
+                fs::read(backup.join("capture.png.json")).unwrap(),
                 sidecar_before
             );
-            assert_eq!(load_rgba(&sidecar::base_path(&path, 0)).unwrap(), stale);
-            assert_eq!(load_rgba(&path).unwrap(), original);
+            assert_eq!(
+                load_rgba(&backup.join("capture.png.base.0.png")).unwrap(),
+                stale
+            );
+            assert_eq!(load_rgba(&backup.join("capture.png")).unwrap(), original);
+            let saved = Document::open(&path).unwrap();
+            assert!(!saved.is_flattened_fallback());
+            assert_eq!(saved.items().len(), 1);
+            assert_eq!(saved.base(), &original);
         }
+    }
+
+    #[test]
+    fn text_drafts_preview_without_saving_and_commit_as_one_undoable_edit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("text.png");
+        let original = RgbaImage::from_pixel(240, 160, ImageRgba([240, 240, 240, 255]));
+        original.save(&path).unwrap();
+        let mut document = Document::open(&path).unwrap();
+        let style = EditStyle {
+            text: "Hello".into(),
+            ..EditStyle::default()
+        };
+        let (draft, _) = document
+            .text_draft_preview(None, [20., 20.], "Hello", &style)
+            .unwrap();
+        assert_ne!(draft, original);
+        assert_eq!(document.items().len(), 0);
+        assert!(!document.can_undo());
+        assert_eq!(load_rgba(&path).unwrap(), original);
+        let index = document
+            .add_annotation(Tool::Text, &[[20., 20.]], &style)
+            .unwrap()
+            .unwrap();
+        document.autosave_atomic().unwrap();
+        let committed = document.render_export().unwrap();
+        assert_eq!(draft, committed);
+        let (replacement, _) = document
+            .text_draft_preview(Some(index), [20., 20.], "Hello\nworld", &style)
+            .unwrap();
+        assert_ne!(replacement, committed);
+        assert_eq!(load_rgba(&path).unwrap(), committed);
+        assert!(document.set_text(index, "Hello\nworld".into()));
+        document.autosave_atomic().unwrap();
+        assert_eq!(load_rgba(&path).unwrap(), replacement);
+        assert_eq!(Document::open(&path).unwrap().selected_text(), None);
+        assert!(document.undo());
+        assert_eq!(document.render_export().unwrap(), committed);
+        assert!(document.redo());
+        assert_eq!(document.render_export().unwrap(), replacement);
+    }
+
+    #[test]
+    fn screenshot_blur_changes_saved_pixels_and_survives_reopening_and_undo() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("blur.png");
+        let original = RgbaImage::from_fn(120, 100, |x, y| {
+            let value = if (x / 3 + y / 3) % 2 == 0 { 0 } else { 255 };
+            ImageRgba([value, value, value, 255])
+        });
+        original.save(&path).unwrap();
+        let mut document = Document::open(&path).unwrap();
+        document
+            .add_annotation(Tool::Blur, &[[20., 20.], [90., 80.]], &EditStyle::default())
+            .unwrap();
+        document.autosave_atomic().unwrap();
+        let saved = load_rgba(&path).unwrap();
+        assert_ne!(saved.get_pixel(40, 40), original.get_pixel(40, 40));
+        assert_eq!(saved.get_pixel(5, 5), original.get_pixel(5, 5));
+        let reopened = Document::open(&path).unwrap();
+        assert_eq!(reopened.render_export().unwrap(), saved);
+        assert!(document.undo());
+        assert_eq!(document.render_export().unwrap(), original);
+        assert!(document.redo());
+        assert_eq!(document.render_export().unwrap(), saved);
     }
 
     #[test]

@@ -179,6 +179,8 @@ pub struct TextInput {
     pub replace: bool,
     pub cursor: usize,
     pub annotation: Option<ImagePoint>,
+    pub annotation_item: Option<usize>,
+    pub annotation_bounds: Option<[f64; 4]>,
 }
 
 impl TextInput {
@@ -451,6 +453,11 @@ pub fn selection_handles([x, y, w, h]: [f64; 4]) -> [ImagePoint; 4] {
     [[x, y], [x + w, y], [x, y + h], [x + w, y + h]]
 }
 
+enum AfterText {
+    Open(PathBuf),
+    Command(Command),
+}
+
 pub struct Gallery {
     pub settings: Settings,
     settings_draft: Option<Settings>,
@@ -499,6 +506,7 @@ pub struct Gallery {
     pub dialog: Option<Dialog>,
     permission_retry: Option<Command>,
     pub input: Option<TextInput>,
+    after_text: Option<AfterText>,
     pub watcher: Option<notify::RecommendedWatcher>,
     pub refreshing: bool,
     refresh_pending: bool,
@@ -601,6 +609,7 @@ impl Gallery {
             dialog: None,
             permission_retry: None,
             input: None,
+            after_text: None,
             watcher: None,
             refreshing: false,
             refresh_pending: false,
@@ -1115,6 +1124,16 @@ impl Gallery {
     }
 
     fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .input
+            .as_ref()
+            .is_some_and(|input| input.field == Field::Annotation)
+        {
+            self.after_text = Some(AfterText::Open(path));
+            self.submit_input(window, cx);
+            self.finish_text_action(window, cx);
+            return;
+        }
         if self.path() == Some(path.as_path()) {
             return;
         }
@@ -1179,6 +1198,10 @@ impl Gallery {
         let Some(document) = &mut editor.document else {
             return;
         };
+        if let Some(reason) = document.write_block_reason().map(str::to_owned) {
+            self.report(reason, cx);
+            return;
+        }
         match change(document) {
             Ok(true) => {}
             Ok(false) => {
@@ -1219,6 +1242,7 @@ impl Gallery {
                     app.report(format!("Save failed. {error}"), cx);
                 }
                 app.reload(window, cx);
+                app.finish_text_action(window, cx);
             },
         );
     }
@@ -1600,12 +1624,108 @@ impl Gallery {
         });
     }
 
+    fn begin_text(
+        &mut self,
+        at: ImagePoint,
+        existing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected = existing
+            .then(|| self.editor()?.document.as_ref()?.selected_text())
+            .flatten();
+        let (annotation_item, value, at) = if let Some((index, text, point, style)) = selected {
+            self.style = style;
+            (Some(index), text, point)
+        } else {
+            (None, String::new(), at)
+        };
+        self.input = Some(TextInput {
+            field: Field::Annotation,
+            title: "Annotation text",
+            cursor: value.len(),
+            value,
+            replace: false,
+            annotation: Some(at),
+            annotation_item,
+            annotation_bounds: None,
+        });
+        window.focus(&self.focus, cx);
+        self.status = Some((
+            if cfg!(target_os = "macos") {
+                "Type on the image. Click outside or press ⌘Enter to finish; Esc to cancel."
+            } else {
+                "Type on the image. Click outside or press Ctrl+Enter to finish; Esc to cancel."
+            }
+            .into(),
+            false,
+        ));
+        self.refresh_text_preview(window, cx);
+    }
+
+    fn refresh_text_preview(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(document) = self.editor().and_then(|editor| editor.document.as_ref()) else {
+            return;
+        };
+        let result = if let Some(input) = self
+            .input
+            .as_ref()
+            .filter(|input| input.field == Field::Annotation)
+        {
+            document
+                .text_draft_preview(
+                    input.annotation_item,
+                    input.annotation.unwrap_or_default(),
+                    &input.value,
+                    &self.style,
+                )
+                .map(|(image, bounds)| (image, Some(bounds)))
+        } else {
+            document.render_preview().map(|image| (image, None))
+        };
+        match result {
+            Ok((pixels, bounds)) => {
+                if let Some(input) = &mut self.input {
+                    input.annotation_bounds = bounds;
+                }
+                if let Some(editor) = self.editor_mut() {
+                    editor.dims = pixels.dimensions();
+                    cx.drop_image(
+                        std::mem::replace(&mut editor.preview, media::preview(pixels)),
+                        Some(window),
+                    );
+                }
+            }
+            Err(error) => self.report(error, cx),
+        }
+        cx.notify();
+    }
+
+    fn finish_text_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.input.is_some() {
+            return;
+        }
+        match self.after_text.take() {
+            Some(AfterText::Open(path)) => self.open(path, window, cx),
+            Some(AfterText::Command(command)) => self.command(command, window, cx),
+            None => {}
+        }
+    }
+
     pub fn mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .input
+            .as_ref()
+            .is_some_and(|input| input.field == Field::Annotation)
+        {
+            self.submit_input(window, cx);
+            return;
+        }
         if self.busy || self.dialog.is_some() || self.input.is_some() {
             return;
         }
@@ -1615,6 +1735,21 @@ impl Gallery {
         let p = fit.image_point(event.position);
         if self.video().is_some_and(|v| !v.draw_blur) {
             return;
+        }
+        if self.video().is_none()
+            && (self.tool == Tool::Text || (self.tool == Tool::Select && event.click_count >= 2))
+        {
+            let text = self
+                .editor_mut()
+                .and_then(|editor| editor.document.as_mut())
+                .and_then(|document| {
+                    document.select_at(p);
+                    document.selected_text()
+                });
+            if text.is_some() {
+                self.begin_text(p, true, window, cx);
+                return;
+            }
         }
         let mut adjustment = None;
         if self.tool == Tool::Select && self.video().is_none() {
@@ -1779,16 +1914,7 @@ impl Gallery {
                     });
                 }
             }
-            Tool::Text => {
-                self.input = Some(TextInput {
-                    field: Field::Annotation,
-                    title: "Annotation text",
-                    value: String::new(),
-                    replace: false,
-                    cursor: 0,
-                    annotation: Some(start),
-                });
-            }
+            Tool::Text => self.begin_text(start, false, window, cx),
             _ => self.add_annotation(tool, drag.points, self.style.clone(), window, cx),
         }
         cx.notify();
@@ -3110,6 +3236,8 @@ impl Gallery {
             value,
             replace: true,
             annotation: None,
+            annotation_item: None,
+            annotation_bounds: None,
         });
         self.menu = None;
         window.focus(&self.focus, cx);
@@ -3129,7 +3257,11 @@ impl Gallery {
         } else {
             match input.field {
                 Field::Annotation => {
-                    if let Some(at) = input.annotation
+                    if let Some(index) = input.annotation_item {
+                        self.edit(window, cx, |document| {
+                            Ok(document.set_text(index, input.value))
+                        });
+                    } else if let Some(at) = input.annotation
                         && !input.value.trim().is_empty()
                     {
                         self.add_annotation(
@@ -3142,6 +3274,8 @@ impl Gallery {
                             window,
                             cx,
                         );
+                    } else {
+                        self.refresh_text_preview(window, cx);
                     }
                 }
                 Field::Hotkey => self.ui_settings_mut().hotkey_capture = input.value,
@@ -3324,6 +3458,16 @@ impl Gallery {
     }
 
     pub fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .input
+            .as_ref()
+            .is_some_and(|input| input.field == Field::Annotation)
+        {
+            self.after_text = Some(AfterText::Command(command));
+            self.submit_input(window, cx);
+            self.finish_text_action(window, cx);
+            return;
+        }
         if self.busy && !matches!(command, Command::CloseDialog | Command::More) {
             return;
         }
@@ -3732,9 +3876,22 @@ impl Gallery {
             stroke.modifiers.control
         };
         if self.input.is_some() {
+            let annotation_editing = self
+                .input
+                .as_ref()
+                .is_some_and(|input| input.field == Field::Annotation);
             match key {
                 "escape" => {
                     self.input = None;
+                }
+                "enter"
+                    if self
+                        .input
+                        .as_ref()
+                        .is_some_and(|input| input.field == Field::Annotation)
+                        && !command =>
+                {
+                    self.input.as_mut().unwrap().insert("\n")
                 }
                 "enter" if !stroke.modifiers.shift => self.submit_input(window, cx),
                 "tab" if matches!(self.dialog, Some(Dialog::Settings(_))) => {
@@ -3790,6 +3947,10 @@ impl Gallery {
                     }
                 }
             }
+            if annotation_editing && !self.busy {
+                self.refresh_text_preview(window, cx);
+            }
+            self.finish_text_action(window, cx);
             cx.stop_propagation();
             cx.notify();
             return;

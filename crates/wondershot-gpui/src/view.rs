@@ -414,6 +414,24 @@ impl Gallery {
                     .collect(),
             ),
         };
+        let inline = self
+            .input
+            .as_ref()
+            .filter(|input| input.field == Field::Annotation);
+        let inline_paint = inline.and_then(|input| {
+            self.editor()?
+                .document
+                .as_ref()?
+                .text_draft_geometry(
+                    input.annotation_item,
+                    input.annotation?,
+                    &input.value,
+                    input.cursor,
+                    &self.style,
+                )
+                .ok()
+        });
+        let selection = if inline.is_some() { None } else { selection };
         let zoom = if self.video().is_some() {
             None
         } else {
@@ -478,119 +496,145 @@ impl Gallery {
                     );
                 }
             }));
-        surface.child(
-            canvas(
-                move |bounds, _, cx| {
-                    let fit = Fit::new(bounds, dims, zoom, pan);
-                    let _ = view.update(cx, |app, _| app.fit = Some(fit));
-                    fit
-                },
-                move |_, fit, window, _| {
-                    if fit.scale <= 0. {
-                        return;
-                    }
-                    if let Some(image) = image {
-                        window.paint_drop_shadows(
-                            fit.bounds,
-                            Corners::default(),
-                            &[BoxShadow {
-                                inset: false,
-                                color: canvas_shadow.into(),
-                                offset: point(px(0.), px(8.)),
-                                blur_radius: px(20.),
-                                spread_radius: px(1.),
-                            }],
-                        );
-                        let _ = window.paint_image(
-                            fit.bounds,
-                            fit.bounds,
-                            Corners::default(),
-                            image,
-                            0,
-                            false,
-                        );
-                    }
-                    for redaction in redactions {
-                        let rect = fit.rect(redaction);
-                        window.paint_quad(fill(rect, rgba(0x00000044)));
-                        outline(window, rect, rgb(accent), 1.);
-                    }
-                    if let Some(selection) = selection {
-                        let rect = fit.rect(selection);
-                        outline(window, rect, rgb(accent), 1.);
-                        let mid = point(rect.center().x, rect.top());
-                        window.paint_quad(fill(
-                            Bounds {
-                                origin: point(mid.x, mid.y - px(18.)),
-                                size: size(px(1.), px(18.)),
-                            },
-                            rgb(accent),
-                        ));
-                        window.paint_quad(quad(
-                            Bounds {
-                                origin: point(mid.x - px(3.), mid.y - px(21.)),
-                                size: size(px(7.), px(7.)),
-                            },
-                            px(4.),
-                            rgb(accent),
-                            px(0.),
-                            transparent_black(),
-                            BorderStyle::Solid,
-                        ));
-                        for corner in [
-                            rect.origin,
-                            rect.top_right(),
-                            rect.bottom_left(),
-                            rect.bottom_right(),
-                        ] {
+        surface
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        let fit = Fit::new(bounds, dims, zoom, pan);
+                        let _ = view.update(cx, |app, _| app.fit = Some(fit));
+                        fit
+                    },
+                    move |_, fit, window, _| {
+                        if fit.scale <= 0. {
+                            return;
+                        }
+                        if let Some(image) = image {
+                            window.paint_drop_shadows(
+                                fit.bounds,
+                                Corners::default(),
+                                &[BoxShadow {
+                                    inset: false,
+                                    color: canvas_shadow.into(),
+                                    offset: point(px(0.), px(8.)),
+                                    blur_radius: px(20.),
+                                    spread_radius: px(1.),
+                                }],
+                            );
+                            let _ = window.paint_image(
+                                fit.bounds,
+                                fit.bounds,
+                                Corners::default(),
+                                image,
+                                0,
+                                false,
+                            );
+                        }
+                        if let Some((mut bounds, caret, height)) = inline_paint {
+                            bounds[2] = bounds[2].max(height * 0.6);
+                            bounds[3] = bounds[3].max(height * 1.2);
+                            outline(window, fit.rect(bounds), rgb(accent), 1.);
+                            let origin = fit.screen_point(caret);
                             window.paint_quad(fill(
                                 Bounds {
-                                    origin: corner - point(px(3.), px(3.)),
-                                    size: size(px(6.), px(6.)),
+                                    origin,
+                                    size: size(px(1.5), px(height as f32 * fit.scale)),
                                 },
                                 rgb(accent),
                             ));
                         }
-                    }
-                    if let Some((points, video_adjustment)) = drag
-                        && let (Some(start), Some(end)) = (points.first(), points.last())
-                    {
-                        if matches!(tool, Tool::Arrow | Tool::Line | Tool::Pen) && !is_blur {
-                            let mut path =
-                                PathBuilder::stroke(px((width as f32 * fit.scale).max(1.)));
-                            path.move_to(fit.screen_point(*start));
-                            if tool == Tool::Pen {
-                                for point in points.iter().skip(1) {
-                                    path.line_to(fit.screen_point(*point));
-                                }
-                            } else {
-                                path.line_to(fit.screen_point(*end));
-                            }
-                            if let Ok(path) = path.build() {
-                                window.paint_path(path, rgb(color));
-                            }
-                        } else if tool != Tool::Select || is_blur {
-                            let geometry = video_adjustment.map_or_else(
-                                || normalized_rect(*start, *end),
-                                |adjustment| adjustment.bounds(*start, *end, dims),
-                            );
-                            let rect = fit.rect(geometry);
-                            if tool == Tool::Highlight {
-                                window.paint_quad(fill(rect, rgba(0xffe00059)));
-                            } else {
-                                outline(
-                                    window,
-                                    rect,
-                                    rgb(if tool == Tool::Box { color } else { accent }),
-                                    2.,
-                                );
+                        for redaction in redactions {
+                            let rect = fit.rect(redaction);
+                            window.paint_quad(fill(rect, rgba(0x00000044)));
+                            outline(window, rect, rgb(accent), 1.);
+                        }
+                        if let Some(selection) = selection {
+                            let rect = fit.rect(selection);
+                            outline(window, rect, rgb(accent), 1.);
+                            let mid = point(rect.center().x, rect.top());
+                            window.paint_quad(fill(
+                                Bounds {
+                                    origin: point(mid.x, mid.y - px(18.)),
+                                    size: size(px(1.), px(18.)),
+                                },
+                                rgb(accent),
+                            ));
+                            window.paint_quad(quad(
+                                Bounds {
+                                    origin: point(mid.x - px(3.), mid.y - px(21.)),
+                                    size: size(px(7.), px(7.)),
+                                },
+                                px(4.),
+                                rgb(accent),
+                                px(0.),
+                                transparent_black(),
+                                BorderStyle::Solid,
+                            ));
+                            for corner in [
+                                rect.origin,
+                                rect.top_right(),
+                                rect.bottom_left(),
+                                rect.bottom_right(),
+                            ] {
+                                window.paint_quad(fill(
+                                    Bounds {
+                                        origin: corner - point(px(3.), px(3.)),
+                                        size: size(px(6.), px(6.)),
+                                    },
+                                    rgb(accent),
+                                ));
                             }
                         }
-                    }
-                },
+                        if let Some((points, video_adjustment)) = drag
+                            && let (Some(start), Some(end)) = (points.first(), points.last())
+                        {
+                            if matches!(tool, Tool::Arrow | Tool::Line | Tool::Pen) && !is_blur {
+                                let mut path =
+                                    PathBuilder::stroke(px((width as f32 * fit.scale).max(1.)));
+                                path.move_to(fit.screen_point(*start));
+                                if tool == Tool::Pen {
+                                    for point in points.iter().skip(1) {
+                                        path.line_to(fit.screen_point(*point));
+                                    }
+                                } else {
+                                    path.line_to(fit.screen_point(*end));
+                                }
+                                if let Ok(path) = path.build() {
+                                    window.paint_path(path, rgb(color));
+                                }
+                            } else if tool != Tool::Select || is_blur {
+                                let geometry = video_adjustment.map_or_else(
+                                    || normalized_rect(*start, *end),
+                                    |adjustment| adjustment.bounds(*start, *end, dims),
+                                );
+                                let rect = fit.rect(geometry);
+                                if tool == Tool::Highlight {
+                                    window.paint_quad(fill(rect, rgba(0xffe00059)));
+                                } else {
+                                    outline(
+                                        window,
+                                        rect,
+                                        rgb(if tool == Tool::Box { color } else { accent }),
+                                        2.,
+                                    );
+                                }
+                            }
+                        }
+                    },
+                )
+                .size_full(),
             )
-            .size_full(),
-        )
+            .when_some(inline, |surface, input| {
+                surface.child(
+                    div()
+                        .id("annotation-input")
+                        .role(Role::TextInput)
+                        .aria_label("Annotation text")
+                        .aria_value(input.value.clone())
+                        .absolute()
+                        .inset_0()
+                        .cursor_text(),
+                )
+            })
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> AnyElement {
@@ -2603,8 +2647,9 @@ impl Gallery {
     fn overlays(&self, cx: &Context<Self>) -> AnyElement {
         let theme = self.theme;
         if let Some(input) = self.input.as_ref().filter(|input| {
-            !matches!(self.dialog, Some(Dialog::Settings(_)))
-                || crate::app::is_number_field(input.field)
+            input.field != Field::Annotation
+                && (!matches!(self.dialog, Some(Dialog::Settings(_)))
+                    || crate::app::is_number_field(input.field))
         }) {
             let value = if input.field.secret() {
                 "•".repeat(input.value.chars().count())
