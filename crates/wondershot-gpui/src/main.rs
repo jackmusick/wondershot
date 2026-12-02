@@ -151,6 +151,8 @@ fn main() -> ExitCode {
         }
         let id = if preview {
             "io.github.jackmusick.wondershot.gpui.preview"
+        } else if cfg!(target_os = "macos") {
+            "io.github.jackmusick.wondershot"
         } else if settings_path == default_settings_path {
             "io.github.jackmusick.wondershot.gpui"
         } else {

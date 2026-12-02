@@ -1,4 +1,4 @@
-name: GPUI macOS preview
+name: Wondershot macOS
 
 on:
   push:
@@ -49,11 +49,11 @@ jobs:
           key: gpui-preview-xcode26.3-rust1.95-${{ matrix.arch }}-${{ hashFiles('crates/wondershot-gpui/Cargo.*', 'crates/wondershot-gpui/src/**', 'crates/wondershot-gpui/assets/**', 'crates/wondershot-core/**', 'crates/wondershot-selector/**', 'src-tauri/icons/**') }}
       - name: Build GPUI
         if: steps.compiled-app.outputs.cache-hit != 'true'
-        run: cargo +1.95.0 build --release --locked --features macos-preview --manifest-path crates/wondershot-gpui/Cargo.toml
+        run: cargo +1.95.0 build --release --locked --manifest-path crates/wondershot-gpui/Cargo.toml
       - name: Test capture and saved-image regressions
         run: |
-          cargo +1.95.0 test --release --locked --features macos-preview --manifest-path crates/wondershot-gpui/Cargo.toml selector_session_keeps_frames_until_the_confirmed_crop_is_saved
-          cargo +1.95.0 test --release --locked --features macos-preview --manifest-path crates/wondershot-gpui/Cargo.toml mismatched_sidecar_base_uses_saved_image_without_rewriting_metadata
+          cargo +1.95.0 test --release --locked --manifest-path crates/wondershot-gpui/Cargo.toml selector_session_keeps_frames_until_the_confirmed_crop_is_saved
+          cargo +1.95.0 test --release --locked --manifest-path crates/wondershot-gpui/Cargo.toml mismatched_sidecar_base_uses_saved_image_without_rewriting_metadata
       - name: Save compiled app
         if: steps.compiled-app.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -65,9 +65,9 @@ jobs:
         run: |
           bash packaging/gpui/build-macos.sh \
             crates/wondershot-gpui/target/release/wondershot-gpui \
-            "artifacts/WonderShot-GPUI-Preview-${{ matrix.arch }}.dmg"
+            "artifacts/Wondershot-macos-${{ matrix.arch }}.dmg"
       - uses: actions/upload-artifact@v4
         with:
-          name: WonderShot-GPUI-Preview-${{ matrix.arch }}
+          name: Wondershot-macos-${{ matrix.arch }}
           path: artifacts/*.dmg
           if-no-files-found: error

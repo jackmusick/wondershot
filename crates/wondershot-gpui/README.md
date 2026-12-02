@@ -20,17 +20,17 @@ Use `--self-check` and `--media-check` for headless diagnostics. The [Linux pack
 
 ## macOS preview
 
-The GPUI macOS preview workflow on `gpui-rewrite` builds an Apple silicon DMG and an Intel DMG as Actions artifacts. It installs as **WonderShot GPUI Preview** with a separate settings file and capture folder. The DMG is ad-hoc signed for testing. Install it by opening the DMG and dragging the app to Applications.
+The GPUI macOS preview workflow on `gpui-rewrite` builds an Apple silicon DMG and an Intel DMG as Actions artifacts. It installs as **Wondershot**, replaces the existing macOS app, and uses the existing Wondershot settings and capture library. The DMG is ad-hoc signed for testing. Install it by opening the DMG and dragging the app to Applications.
 
 To build and run it from source on a Mac, select Xcode with the macOS 26 SDK. The workflow uses Xcode 26.3. Run these commands from the repository root:
 
 ```sh
 rustup toolchain install 1.95.0 --profile minimal
 xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
-cargo +1.95.0 run --locked --features macos-preview --manifest-path crates/wondershot-gpui/Cargo.toml
+cargo +1.95.0 run --locked --manifest-path crates/wondershot-gpui/Cargo.toml
 ```
 
-Install FFmpeg with `brew install ffmpeg` to try video playback and editing. The `macos-preview` feature keeps source builds on the preview settings and capture folder.
+Install FFmpeg with `brew install ffmpeg` to try video playback and editing. The optional `macos-preview` feature keeps explicitly isolated source builds on a separate settings file and capture folder; packaged builds do not enable it.
 
 ## Existing captures
 
