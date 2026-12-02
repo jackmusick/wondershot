@@ -501,6 +501,7 @@ pub struct Gallery {
     pub input: Option<TextInput>,
     pub watcher: Option<notify::RecommendedWatcher>,
     pub refreshing: bool,
+    refresh_pending: bool,
     pub capture: Arc<capture::CaptureService>,
     pub recording: Option<RecordingUi>,
     countdown: Option<WindowHandle<capture_ui::Countdown>>,
@@ -602,6 +603,7 @@ impl Gallery {
             input: None,
             watcher: None,
             refreshing: false,
+            refresh_pending: false,
             capture,
             recording: None,
             countdown: None,
@@ -794,6 +796,7 @@ impl Gallery {
 
     pub fn reload(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.refreshing {
+            self.refresh_pending = true;
             return;
         }
         self.refreshing = true;
@@ -802,11 +805,13 @@ impl Gallery {
         let cached: HashMap<_, _> = self
             .entries
             .iter()
-            .map(|entry| {
-                (
-                    (entry.capture.path.clone(), entry.capture.created_at),
-                    entry.thumbnail.clone(),
-                )
+            .filter_map(|entry| {
+                entry.thumbnail.clone().map(|thumbnail| {
+                    (
+                        (entry.capture.path.clone(), entry.capture.created_at),
+                        thumbnail,
+                    )
+                })
             })
             .collect();
         let work = cx.background_executor().spawn(async move {
@@ -816,7 +821,7 @@ impl Gallery {
                     if let Some(image) = cached.get(&(capture.path.clone(), capture.created_at)) {
                         media::Entry {
                             capture,
-                            thumbnail: image.clone(),
+                            thumbnail: Some(image.clone()),
                         }
                     } else {
                         media::entry(capture)
@@ -838,6 +843,9 @@ impl Gallery {
                     {
                         cx.drop_image(image, Some(window));
                     }
+                }
+                if std::mem::take(&mut app.refresh_pending) {
+                    app.reload(window, cx);
                 }
                 cx.notify();
             });
