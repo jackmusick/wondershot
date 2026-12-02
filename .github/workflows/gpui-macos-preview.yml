@@ -41,6 +41,12 @@ jobs:
           rustup toolchain install 1.95.0 --profile minimal
           brew list ffmpeg >/dev/null 2>&1 || brew install ffmpeg
           xcrun -sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/wondershot-gpui
+          shared-key: macos-${{ matrix.arch }}-rust1.95-xcode26.3
+          cache-on-failure: true
       - name: Restore compiled app
         id: compiled-app
         uses: actions/cache/restore@v4

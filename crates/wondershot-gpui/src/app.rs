@@ -1663,7 +1663,7 @@ impl Gallery {
         self.refresh_text_preview(window, cx);
     }
 
-    fn refresh_text_preview(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn refresh_text_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(document) = self.editor().and_then(|editor| editor.document.as_ref()) else {
             return;
         };
