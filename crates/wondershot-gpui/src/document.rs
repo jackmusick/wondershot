@@ -110,6 +110,44 @@ pub struct Document {
     recovery_backup: OnceLock<PathBuf>,
 }
 
+/// Immutable drag-start data. Rendering intermediate positions never changes
+/// the editable document, its undo stack, or the saved image.
+pub struct SelectionDragPreview {
+    base: RgbaImage,
+    items: Vec<Item>,
+    effects: Effects,
+    selection: usize,
+}
+
+impl SelectionDragPreview {
+    pub fn render(&self, delta: Point) -> Result<(RgbaImage, Rect), String> {
+        if !delta.iter().all(|value| value.is_finite()) {
+            return Err("Invalid drag position".into());
+        }
+        let mut selected = self.items[self.selection].clone();
+        translate_item(&mut selected, delta);
+        let bounds = item_bounds(&selected).ok_or("Selection bounds are unavailable")?;
+        let mut image = self.base.clone();
+        for (index, item) in self.items.iter().enumerate() {
+            render_item(
+                &mut image,
+                if index == self.selection {
+                    &selected
+                } else {
+                    item
+                },
+            )?;
+        }
+        if self.effects.rounded {
+            image = imageops::rounded_corners(&image, self.effects.corner_radius.max(0) as u32);
+        }
+        if self.effects.fade {
+            image = imageops::bottom_fade(&image, self.effects.fade_height.max(0) as u32);
+        }
+        Ok((image, bounds))
+    }
+}
+
 impl Document {
     pub fn from_image(path: PathBuf, base: RgbaImage) -> Self {
         Self {
@@ -471,11 +509,24 @@ impl Document {
             .and_then(item_bounds)
     }
 
+    pub fn selection_drag_preview(&self) -> Option<SelectionDragPreview> {
+        let selection = self.selection?;
+        if self.write_blocked.is_some() || self.items.get(selection).is_none() {
+            return None;
+        }
+        Some(SelectionDragPreview {
+            base: self.base.clone(),
+            items: self.items.clone(),
+            effects: self.effects.clone(),
+            selection,
+        })
+    }
+
     pub fn translate_selection(&mut self, delta: Point) -> bool {
         let Some(index) = self.selection else {
             return false;
         };
-        if !delta.iter().all(|v| v.is_finite()) {
+        if !delta.iter().all(|v| v.is_finite()) || delta.iter().all(|v| v.abs() <= f64::EPSILON) {
             return false;
         }
         self.push_history();
@@ -2170,6 +2221,63 @@ mod tests {
                 .unwrap()
                 .contains("future_field")
         );
+    }
+
+    #[test]
+    fn selection_drag_previews_move_before_commit_and_preserve_one_undo_step() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("drag.png");
+        let base = RgbaImage::from_fn(160, 120, |x, y| {
+            let value = if (x / 3 + y / 3) % 2 == 0 { 0 } else { 255 };
+            ImageRgba([value, value, value, 255])
+        });
+        for tool in [Tool::Box, Tool::Text, Tool::Blur, Tool::Pixelate] {
+            base.save(&path).unwrap();
+            let mut document = Document::from_image(path.clone(), base.clone());
+            document
+                .add_annotation(
+                    tool,
+                    &[[10., 10.], [40., 40.]],
+                    &EditStyle {
+                        text: "Drag".into(),
+                        ..EditStyle::default()
+                    },
+                )
+                .unwrap();
+            document.autosave_atomic().unwrap();
+            let original = document.render_export().unwrap();
+            let original_bounds = document.selection_bounds().unwrap();
+            let undo_count = document.undo.len();
+            let snapshot = document.selection_drag_preview().unwrap();
+            for delta in [[12., 5.], [25., 15.], [40., 20.]] {
+                let (preview, bounds) = snapshot.render(delta).unwrap();
+                assert_ne!(preview, original, "{tool:?}");
+                assert_eq!(
+                    bounds,
+                    [
+                        original_bounds[0] + delta[0],
+                        original_bounds[1] + delta[1],
+                        original_bounds[2],
+                        original_bounds[3]
+                    ]
+                );
+                assert_eq!(document.render_export().unwrap(), original);
+                assert_eq!(load_rgba(&path).unwrap(), original);
+                assert_eq!(document.undo.len(), undo_count);
+            }
+            assert!(!document.translate_selection([0., 0.]));
+            assert_eq!(document.undo.len(), undo_count);
+            let (final_preview, _) = snapshot.render([40., 20.]).unwrap();
+            assert!(document.translate_selection([40., 20.]));
+            assert_eq!(document.undo.len(), undo_count + 1);
+            assert_eq!(document.render_export().unwrap(), final_preview);
+            document.autosave_atomic().unwrap();
+            assert_eq!(load_rgba(&path).unwrap(), final_preview);
+            assert!(document.undo());
+            assert_eq!(document.render_export().unwrap(), original);
+            assert!(document.redo());
+            assert_eq!(document.render_export().unwrap(), final_preview);
+        }
     }
 
     #[test]

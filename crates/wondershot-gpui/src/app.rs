@@ -11,7 +11,7 @@ use wondershot_core::{cli::CliAction, settings::Settings, share};
 
 use crate::{
     capture, capture_ui, desktop,
-    document::{Document, EditStyle, Point as ImagePoint, Tool},
+    document::{Document, EditStyle, Point as ImagePoint, SelectionDragPreview, Tool},
     integration::{self, AiOutput, AiTool},
     media, native_drag,
     theme::Theme,
@@ -411,6 +411,7 @@ pub struct Drag {
     pub points: Vec<ImagePoint>,
     pub adjustment: Option<SelectionAdjustment>,
     pub video_adjustment: Option<VideoAdjustment>,
+    pub selection_preview: Option<Arc<SelectionDragPreview>>,
 }
 
 #[derive(Clone, Copy)]
@@ -453,6 +454,12 @@ pub fn selection_handles([x, y, w, h]: [f64; 4]) -> [ImagePoint; 4] {
     [[x, y], [x + w, y], [x, y + h], [x + w, y + h]]
 }
 
+struct SelectionPreviewRequest {
+    snapshot: Arc<SelectionDragPreview>,
+    delta: ImagePoint,
+    epoch: u64,
+}
+
 enum AfterText {
     Open(PathBuf),
     Command(Command),
@@ -480,6 +487,10 @@ pub struct Gallery {
     pub blur_span_bounds: Option<Bounds<Pixels>>,
     pub blur_span_drag: Option<BlurSpanDrag>,
     pub drag: Option<Drag>,
+    pub selection_drag_bounds: Option<[f64; 4]>,
+    selection_preview_epoch: u64,
+    selection_preview_running: bool,
+    selection_preview_pending: Option<SelectionPreviewRequest>,
     pub panning: Option<(gpui::Point<Pixels>, gpui::Point<Pixels>)>,
     pub status: Option<(String, bool)>,
     pub busy: bool,
@@ -583,6 +594,10 @@ impl Gallery {
             blur_span_bounds: None,
             blur_span_drag: None,
             drag: None,
+            selection_drag_bounds: None,
+            selection_preview_epoch: 0,
+            selection_preview_running: false,
+            selection_preview_pending: None,
             panning: None,
             status: None,
             busy: false,
@@ -1155,6 +1170,9 @@ impl Gallery {
     }
 
     fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection_preview_epoch = self.selection_preview_epoch.wrapping_add(1);
+        self.selection_preview_pending = None;
+        self.selection_drag_bounds = None;
         match self.active.take() {
             Some(Active::Image(editor)) => cx.drop_image(editor.preview, Some(window)),
             Some(Active::Video(video)) => {
@@ -1205,6 +1223,9 @@ impl Gallery {
         match change(document) {
             Ok(true) => {}
             Ok(false) => {
+                if self.selection_drag_bounds.take().is_some() {
+                    self.refresh_editor_preview(window, cx);
+                }
                 cx.notify();
                 return;
             }
@@ -1241,6 +1262,7 @@ impl Gallery {
                 if let Err(error) = save {
                     app.report(format!("Save failed. {error}"), cx);
                 }
+                app.selection_drag_bounds = None;
                 app.reload(window, cx);
                 app.finish_text_action(window, cx);
             },
@@ -1660,10 +1682,10 @@ impl Gallery {
             .into(),
             false,
         ));
-        self.refresh_text_preview(window, cx);
+        self.refresh_editor_preview(window, cx);
     }
 
-    fn refresh_text_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn refresh_editor_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(document) = self.editor().and_then(|editor| editor.document.as_ref()) else {
             return;
         };
@@ -1710,6 +1732,65 @@ impl Gallery {
             Some(AfterText::Command(command)) => self.command(command, window, cx),
             None => {}
         }
+    }
+
+    fn cancel_selection_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection_preview_epoch = self.selection_preview_epoch.wrapping_add(1);
+        self.selection_preview_pending = None;
+        if self.selection_drag_bounds.take().is_some() {
+            self.refresh_editor_preview(window, cx);
+        }
+    }
+
+    fn start_selection_preview(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.selection_preview_running {
+            return;
+        }
+        let Some(request) = self.selection_preview_pending.take() else {
+            return;
+        };
+        self.selection_preview_running = true;
+        let epoch = request.epoch;
+        let task = cx.background_executor().spawn(async move {
+            request
+                .snapshot
+                .render(request.delta)
+                .map(|(pixels, bounds)| {
+                    let dims = pixels.dimensions();
+                    (media::preview(pixels), dims, bounds)
+                })
+        });
+        cx.spawn_in(window, async move |entity, cx| {
+            let result = task.await;
+            let _ = entity.update_in(cx, |app, window, cx| {
+                app.selection_preview_running = false;
+                if app.selection_preview_epoch == epoch
+                    && app
+                        .drag
+                        .as_ref()
+                        .is_some_and(|drag| drag.selection_preview.is_some())
+                {
+                    match result {
+                        Ok((image, dims, bounds)) => {
+                            if let Some(editor) = app.editor_mut() {
+                                editor.dims = dims;
+                                cx.drop_image(
+                                    std::mem::replace(&mut editor.preview, image),
+                                    Some(window),
+                                );
+                                app.selection_drag_bounds = Some(bounds);
+                            }
+                            cx.notify();
+                        }
+                        Err(error) => app.report(error, cx),
+                    }
+                }
+                // Keep one render in flight and coalesce mouse events to the
+                // latest requested position, rather than queuing every sample.
+                app.start_selection_preview(window, cx);
+            });
+        })
+        .detach();
     }
 
     pub fn mouse_down(
@@ -1822,24 +1903,63 @@ impl Gallery {
                 resizing,
             })
         });
+        self.selection_preview_epoch = self.selection_preview_epoch.wrapping_add(1);
+        self.selection_preview_pending = None;
+        self.selection_drag_bounds = None;
         self.drag = Some(Drag {
             points: vec![p],
             adjustment,
             video_adjustment,
+            selection_preview: None,
         });
         cx.notify();
     }
 
-    pub fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some((origin, pan)) = self.panning {
             self.pan = pan + (event.position - origin);
             cx.notify();
         }
+        let mut preview_move = false;
         if let (Some(drag), Some(fit)) = (&mut self.drag, self.fit) {
             let p = fit.image_point(event.position);
             if drag.points.last() != Some(&p) {
                 drag.points.push(p);
+                preview_move = self.tool == Tool::Select && drag.adjustment.is_none();
                 cx.notify();
+            }
+        }
+        if preview_move && self.video().is_none() {
+            if self
+                .drag
+                .as_ref()
+                .is_some_and(|drag| drag.selection_preview.is_none())
+            {
+                let snapshot = self
+                    .editor()
+                    .and_then(|editor| editor.document.as_ref())
+                    .and_then(Document::selection_drag_preview)
+                    .map(Arc::new);
+                if let Some(drag) = &mut self.drag {
+                    drag.selection_preview = snapshot;
+                }
+            }
+            if let Some(drag) = &self.drag
+                && let Some(snapshot) = &drag.selection_preview
+            {
+                let start = drag.points[0];
+                let end = *drag.points.last().unwrap();
+                self.selection_preview_pending = Some(SelectionPreviewRequest {
+                    snapshot: snapshot.clone(),
+                    delta: [end[0] - start[0], end[1] - start[1]],
+                    epoch: self.selection_preview_epoch,
+                });
+                self.start_selection_preview(window, cx);
             }
         }
     }
@@ -1854,6 +1974,16 @@ impl Gallery {
             drag.points.push(end);
         }
         let rect = normalized_rect(start, end);
+        let live_selection = drag.selection_preview.is_some();
+        if live_selection {
+            self.selection_preview_epoch = self.selection_preview_epoch.wrapping_add(1);
+            self.selection_preview_pending = None;
+            self.selection_drag_bounds = self
+                .editor()
+                .and_then(|editor| editor.document.as_ref())
+                .and_then(Document::selection_bounds)
+                .map(|[x, y, w, h]| [x + end[0] - start[0], y + end[1] - start[1], w, h]);
+        }
         if let Some(adjustment) = drag.adjustment {
             match adjustment {
                 SelectionAdjustment::Resize { anchor } => {
@@ -1900,7 +2030,7 @@ impl Gallery {
         match tool {
             Tool::Select => {
                 let delta = [end[0] - start[0], end[1] - start[1]];
-                if delta.iter().any(|v| v.abs() >= 1.) {
+                if live_selection || delta.iter().any(|v| v.abs() >= 1.) {
                     self.edit(window, cx, |document| {
                         Ok(document.translate_selection(delta))
                     });
@@ -3287,7 +3417,7 @@ impl Gallery {
                             cx,
                         );
                     } else {
-                        self.refresh_text_preview(window, cx);
+                        self.refresh_editor_preview(window, cx);
                     }
                 }
                 Field::Hotkey => self.ui_settings_mut().hotkey_capture = input.value,
@@ -3577,6 +3707,7 @@ impl Gallery {
             Command::Camera => self.toggle_camera(window, cx),
             Command::Share => self.share(window, cx),
             Command::Tool(tool) => {
+                self.cancel_selection_preview(window, cx);
                 self.tool = tool;
                 self.drag = None;
                 window.focus(&self.focus, cx);
@@ -3960,7 +4091,7 @@ impl Gallery {
                 }
             }
             if annotation_editing && !self.busy {
-                self.refresh_text_preview(window, cx);
+                self.refresh_editor_preview(window, cx);
             }
             self.finish_text_action(window, cx);
             cx.stop_propagation();
@@ -3970,6 +4101,7 @@ impl Gallery {
         if key == "escape" {
             self.menu = None;
             self.close_dialog();
+            self.cancel_selection_preview(window, cx);
             self.drag = None;
             window.focus(&self.focus, cx);
             cx.notify();

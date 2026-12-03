@@ -431,7 +431,11 @@ impl Gallery {
                 )
                 .ok()
         });
-        let selection = if inline.is_some() { None } else { selection };
+        let selection = if inline.is_some() {
+            None
+        } else {
+            self.selection_drag_bounds.or(selection)
+        };
         let zoom = if self.video().is_some() {
             None
         } else {
