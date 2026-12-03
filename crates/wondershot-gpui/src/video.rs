@@ -473,12 +473,13 @@ impl VideoDraftHistory {
     }
 
     pub fn replace_and_save(&mut self, video: &Path, draft: VideoDraft) -> Result<bool, String> {
-        if self.replace(draft)? {
-            self.current.save(video)?;
-            Ok(true)
-        } else {
-            Ok(false)
+        let mut next = self.clone();
+        if !next.replace(draft)? {
+            return Ok(false);
         }
+        next.current.save(video)?;
+        *self = next;
+        Ok(true)
     }
 
     pub fn undo(&mut self) -> bool {
@@ -491,12 +492,13 @@ impl VideoDraftHistory {
     }
 
     pub fn undo_and_save(&mut self, video: &Path) -> Result<bool, String> {
-        if self.undo() {
-            self.current.save(video)?;
-            Ok(true)
-        } else {
-            Ok(false)
+        let mut next = self.clone();
+        if !next.undo() {
+            return Ok(false);
         }
+        next.current.save(video)?;
+        *self = next;
+        Ok(true)
     }
 
     pub fn redo(&mut self) -> bool {
@@ -508,12 +510,13 @@ impl VideoDraftHistory {
     }
 
     pub fn redo_and_save(&mut self, video: &Path) -> Result<bool, String> {
-        if self.redo() {
-            self.current.save(video)?;
-            Ok(true)
-        } else {
-            Ok(false)
+        let mut next = self.clone();
+        if !next.redo() {
+            return Ok(false);
         }
+        next.current.save(video)?;
+        *self = next;
+        Ok(true)
     }
 }
 

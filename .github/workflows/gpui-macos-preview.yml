@@ -2,7 +2,15 @@ name: Wondershot macOS
 
 on:
   push:
-    branches: [gpui-rewrite]
+    branches: [main, gpui-rewrite]
+  pull_request:
+    paths:
+      - 'crates/wondershot-gpui/**'
+      - 'crates/wondershot-core/**'
+      - 'crates/wondershot-selector/**'
+      - 'packaging/gpui/**'
+      - 'scripts/test-native.sh'
+      - '.github/workflows/gpui-macos-preview.yml'
   workflow_dispatch:
 
 permissions:
@@ -14,7 +22,6 @@ concurrency:
 
 jobs:
   build:
-    if: github.ref_name == 'gpui-rewrite' || github.event_name == 'workflow_dispatch'
     name: macOS / ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
@@ -56,10 +63,10 @@ jobs:
       - name: Build GPUI
         if: steps.compiled-app.outputs.cache-hit != 'true'
         run: cargo +1.95.0 build --release --locked --manifest-path crates/wondershot-gpui/Cargo.toml
-      - name: Test native editor and capture regressions
+      - name: Test all native acceptance and media regressions
         run: |
-          cargo +1.95.0 test --release --locked --manifest-path crates/wondershot-gpui/Cargo.toml capture::tests
-          cargo +1.95.0 test --release --locked --manifest-path crates/wondershot-gpui/Cargo.toml document::tests
+          cargo +1.95.0 test --release --locked --manifest-path crates/wondershot-gpui/Cargo.toml
+          cargo +1.95.0 test --release --locked --manifest-path crates/wondershot-gpui/Cargo.toml -p wondershot-core --lib
       - name: Save compiled app
         if: steps.compiled-app.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4

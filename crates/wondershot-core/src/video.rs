@@ -100,7 +100,10 @@ pub fn build_blur_filter(
             h = h.min(video_h - y);
         }
         let radius = r.blur.unwrap_or(blur).max(1).min(w / 4).min(h / 4);
-        parts.push(format!("[c{i}]crop={w}:{h}:{x}:{y},boxblur={radius}[b{i}]"));
+        // Chroma planes can be half the luma dimensions. FFmpeg rejects a
+        // radius equal to half a plane's size, so clamp chroma independently.
+        let chroma_radius = radius.min((w / 4 - 1).max(0)).min((h / 4 - 1).max(0));
+        parts.push(format!("[c{i}]crop={w}:{h}:{x}:{y},boxblur={radius}:chroma_radius={chroma_radius}[b{i}]"));
         let out = format!("v{i}");
         parts.push(format!(
             "[{cur}][b{i}]overlay={x}:{y}:enable='between(t,{:.3},{:.3})'[{out}]",
@@ -320,7 +323,7 @@ mod tests {
         let (g, out) = build_blur_filter(&r, 14, 0, 0);
         assert!(g.contains("split=2[base][c0]"), "graph: {g}");
         assert!(
-            g.contains("[c0]crop=200:120:100:50,boxblur=14[b0]"),
+            g.contains("[c0]crop=200:120:100:50,boxblur=14:chroma_radius=14[b0]"),
             "graph: {g}"
         );
         assert!(

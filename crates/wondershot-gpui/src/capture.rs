@@ -307,6 +307,65 @@ impl Default for RecordingSlot {
 }
 
 /// The native implementation behind GPUI capture and recorder controls.
+/// Device boundary for native controller acceptance tests. The production
+/// implementation below retains all OS permission and capture behavior.
+pub trait CaptureBackend: Send + Sync {
+    fn output_directory(&self) -> Option<&Path> {
+        None
+    }
+    fn subscribe(&self) -> Receiver<CaptureEvent>;
+    fn capture(&self, request: CaptureRequest) -> Result<CaptureResult, CaptureError>;
+    fn select_recording_rect(
+        &self,
+        target: RecordingTarget,
+        cursor: bool,
+    ) -> Result<Option<ScreenRect>, CaptureError>;
+    fn start_recording(&self, request: RecordingRequest) -> Result<RecordingStart, CaptureError>;
+    fn pause_recording(&self) -> Result<(), CaptureError>;
+    fn resume_recording(&self) -> Result<(), CaptureError>;
+    fn stop_recording(&self) -> Result<(), CaptureError>;
+    fn permission(&self) -> ScreenCapturePermission {
+        screen_capture_permission_status()
+    }
+    fn request_permission(&self) -> ScreenCapturePermission {
+        request_screen_capture_permission()
+    }
+    fn open_permission_settings(&self) -> Result<(), CaptureError> {
+        open_screen_capture_permission_settings()
+    }
+}
+
+impl CaptureBackend for CaptureService {
+    fn output_directory(&self) -> Option<&Path> {
+        Some(&self.library_dir)
+    }
+    fn subscribe(&self) -> Receiver<CaptureEvent> {
+        CaptureService::subscribe(self)
+    }
+    fn capture(&self, request: CaptureRequest) -> Result<CaptureResult, CaptureError> {
+        CaptureService::capture(self, request)
+    }
+    fn select_recording_rect(
+        &self,
+        target: RecordingTarget,
+        cursor: bool,
+    ) -> Result<Option<ScreenRect>, CaptureError> {
+        CaptureService::select_recording_rect(self, target, cursor)
+    }
+    fn start_recording(&self, request: RecordingRequest) -> Result<RecordingStart, CaptureError> {
+        CaptureService::start_recording(self, request)
+    }
+    fn pause_recording(&self) -> Result<(), CaptureError> {
+        CaptureService::pause_recording(self)
+    }
+    fn resume_recording(&self) -> Result<(), CaptureError> {
+        CaptureService::resume_recording(self)
+    }
+    fn stop_recording(&self) -> Result<(), CaptureError> {
+        CaptureService::stop_recording(self)
+    }
+}
+
 #[derive(Clone)]
 pub struct CaptureService {
     library_dir: PathBuf,

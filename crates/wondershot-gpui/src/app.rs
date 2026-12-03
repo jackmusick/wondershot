@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -7,16 +7,23 @@ use std::{
 };
 
 use gpui::{prelude::*, *};
-use wondershot_core::{cli::CliAction, settings::Settings, share};
+use wondershot_core::{cli::CliAction, settings::Settings};
 
 use crate::{
     capture, capture_ui, desktop,
-    document::{Document, EditStyle, Point as ImagePoint, SelectionDragPreview, Tool},
+    document::{
+        Document, EditStyle, Point as ImagePoint, SelectionControls, SelectionDragPreview,
+        SelectionEdit, Tool,
+    },
     integration::{self, AiOutput, AiTool},
+    interaction::{self, Handle, SelectionGesture},
     media, native_drag,
     theme::Theme,
     video,
 };
+
+type ClipboardSink =
+    Arc<dyn Fn(&[PathBuf], bool) -> Result<Option<arboard::Clipboard>, String> + Send + Sync>;
 
 pub struct Editor {
     pub path: PathBuf,
@@ -26,14 +33,17 @@ pub struct Editor {
     pub can_undo: bool,
     pub can_redo: bool,
     pub save_error: bool,
+    pub disk_revision: Option<(u64, std::time::SystemTime)>,
 }
 
 impl Editor {
     fn open(path: PathBuf) -> Result<Self, String> {
         let document = Document::open(&path)?;
         let pixels = document.render_preview()?;
+        let disk_revision = source_revision(&path);
         Ok(Self {
             path,
+            disk_revision,
             dims: pixels.dimensions(),
             preview: media::preview(pixels),
             can_undo: false,
@@ -178,6 +188,7 @@ pub struct TextInput {
     pub value: String,
     pub replace: bool,
     pub cursor: usize,
+    pub anchor: Option<usize>,
     pub annotation: Option<ImagePoint>,
     pub annotation_item: Option<usize>,
     pub annotation_bounds: Option<[f64; 4]>,
@@ -199,17 +210,28 @@ impl TextInput {
                 .map_or(0, char::len_utf8)
     }
 
-    fn insert(&mut self, text: &str) {
-        if std::mem::take(&mut self.replace) {
-            self.value.clear();
-            self.cursor = 0;
+    pub fn selection_range(&self) -> Option<std::ops::Range<usize>> {
+        if self.replace && !self.value.is_empty() {
+            return Some(0..self.value.len());
         }
+        self.anchor
+            .filter(|anchor| *anchor != self.cursor)
+            .map(|anchor| anchor.min(self.cursor)..anchor.max(self.cursor))
+    }
+
+    fn insert(&mut self, text: &str) {
+        if let Some(range) = self.selection_range() {
+            self.cursor = range.start;
+            self.value.replace_range(range, "");
+        }
+        self.replace = false;
+        self.anchor = None;
         self.value.insert_str(self.cursor, text);
         self.cursor += text.len();
     }
 
     fn delete(&mut self, backwards: bool) {
-        if self.replace {
+        if self.selection_range().is_some() {
             self.insert("");
         } else if backwards {
             let previous = self.left();
@@ -217,6 +239,106 @@ impl TextInput {
             self.cursor = previous;
         } else {
             self.value.replace_range(self.cursor..self.right(), "");
+        }
+        self.anchor = None;
+    }
+
+    fn navigate(&mut self, key: &str, word: bool, command: bool, extend: bool) {
+        let original = self.cursor;
+        let range = self.selection_range();
+        self.replace = false;
+        let line_start = self.value[..self.cursor].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = self.value[self.cursor..]
+            .find('\n')
+            .map_or(self.value.len(), |i| self.cursor + i);
+        self.cursor = match key {
+            "home" => {
+                if command {
+                    0
+                } else {
+                    line_start
+                }
+            }
+            "end" => {
+                if command {
+                    self.value.len()
+                } else {
+                    line_end
+                }
+            }
+            "left" if !extend && range.is_some() => range.unwrap().start,
+            "right" if !extend && range.is_some() => range.unwrap().end,
+            "left" if command => line_start,
+            "right" if command => line_end,
+            "left" if word => {
+                let mut p = self.cursor;
+                while p > 0 {
+                    let c = self.value[..p].chars().next_back().unwrap();
+                    if !c.is_whitespace() {
+                        break;
+                    }
+                    p -= c.len_utf8();
+                }
+                while p > 0 {
+                    let c = self.value[..p].chars().next_back().unwrap();
+                    if c.is_whitespace() {
+                        break;
+                    }
+                    p -= c.len_utf8();
+                }
+                p
+            }
+            "right" if word => {
+                let mut p = self.cursor;
+                while p < self.value.len() {
+                    let c = self.value[p..].chars().next().unwrap();
+                    if c.is_whitespace() {
+                        break;
+                    }
+                    p += c.len_utf8();
+                }
+                while p < self.value.len() {
+                    let c = self.value[p..].chars().next().unwrap();
+                    if !c.is_whitespace() {
+                        break;
+                    }
+                    p += c.len_utf8();
+                }
+                p
+            }
+            "left" => self.left(),
+            "right" => self.right(),
+            "up" | "down" => {
+                let column = self.value[line_start..self.cursor].chars().count();
+                let target = if key == "up" {
+                    if line_start == 0 {
+                        0..0
+                    } else {
+                        let end = line_start - 1;
+                        let start = self.value[..end].rfind('\n').map_or(0, |i| i + 1);
+                        start..end
+                    }
+                } else if line_end == self.value.len() {
+                    self.value.len()..self.value.len()
+                } else {
+                    let start = line_end + 1;
+                    let end = self.value[start..]
+                        .find('\n')
+                        .map_or(self.value.len(), |i| start + i);
+                    start..end
+                };
+                target.start
+                    + self.value[target.clone()]
+                        .char_indices()
+                        .nth(column)
+                        .map_or(target.len(), |(i, _)| i)
+            }
+            _ => self.cursor,
+        };
+        if extend {
+            self.anchor.get_or_insert(original);
+        } else {
+            self.anchor = None;
         }
     }
 }
@@ -310,6 +432,7 @@ pub enum Command {
     ZoomOut,
     Copy,
     SaveAs,
+    RetrySave,
     Reveal,
     Pin,
     Trash,
@@ -395,6 +518,11 @@ impl Fit {
         ]
     }
 
+    pub fn unclamped_image_point(self, position: gpui::Point<Pixels>) -> ImagePoint {
+        let rel = (position - self.bounds.origin) / self.scale.max(0.0001);
+        [f64::from(f32::from(rel.x)), f64::from(f32::from(rel.y))]
+    }
+
     pub fn screen_point(self, p: ImagePoint) -> gpui::Point<Pixels> {
         self.bounds.origin + point(px(p[0] as f32 * self.scale), px(p[1] as f32 * self.scale))
     }
@@ -409,15 +537,9 @@ impl Fit {
 
 pub struct Drag {
     pub points: Vec<ImagePoint>,
-    pub adjustment: Option<SelectionAdjustment>,
+    pub adjustment: Option<SelectionGesture>,
     pub video_adjustment: Option<VideoAdjustment>,
     pub selection_preview: Option<Arc<SelectionDragPreview>>,
-}
-
-#[derive(Clone, Copy)]
-pub enum SelectionAdjustment {
-    Resize { anchor: ImagePoint },
-    Rotate { center: ImagePoint },
 }
 
 #[derive(Clone, Copy)]
@@ -450,19 +572,31 @@ impl VideoAdjustment {
     }
 }
 
-pub fn selection_handles([x, y, w, h]: [f64; 4]) -> [ImagePoint; 4] {
-    [[x, y], [x + w, y], [x, y + h], [x + w, y + h]]
+enum PreviewSource {
+    Image(Arc<SelectionDragPreview>, SelectionEdit),
+    Video {
+        path: PathBuf,
+        position: f64,
+        draft: video::VideoDraft,
+        bounds: [f64; 4],
+    },
 }
-
 struct SelectionPreviewRequest {
-    snapshot: Arc<SelectionDragPreview>,
-    delta: ImagePoint,
+    source: PreviewSource,
     epoch: u64,
 }
 
 enum AfterText {
     Open(PathBuf),
     Command(Command),
+    Drag(PathBuf),
+}
+
+enum DeferredAction {
+    Command(Command),
+    Open(PathBuf),
+    Select(PathBuf, Modifiers),
+    Drag(PathBuf),
 }
 
 pub struct Gallery {
@@ -482,11 +616,14 @@ pub struct Gallery {
     pub zoom: Option<f32>,
     pub pan: gpui::Point<Pixels>,
     pub fit: Option<Fit>,
+    pub canvas_bounds: Option<Bounds<Pixels>>,
     pub timeline_bounds: Option<Bounds<Pixels>>,
     pub timeline_drag: Option<TimelineDrag>,
     pub blur_span_bounds: Option<Bounds<Pixels>>,
     pub blur_span_drag: Option<BlurSpanDrag>,
     pub drag: Option<Drag>,
+    pub selection_drag_controls: Option<SelectionControls>,
+    pub hover_handle: Option<Handle>,
     pub selection_drag_bounds: Option<[f64; 4]>,
     selection_preview_epoch: u64,
     selection_preview_running: bool,
@@ -495,6 +632,8 @@ pub struct Gallery {
     pub status: Option<(String, bool)>,
     pub busy: bool,
     pub clipboard: Option<arboard::Clipboard>,
+    clipboard_sink: ClipboardSink,
+    integrations: Arc<dyn integration::IntegrationBackend>,
     outbound_drag: bool,
     wayland_drag_video: Option<StagedVideoDrag>,
     desktop: desktop::DesktopIntegration,
@@ -518,15 +657,18 @@ pub struct Gallery {
     permission_retry: Option<Command>,
     pub input: Option<TextInput>,
     after_text: Option<AfterText>,
+    text_selecting: bool,
+    deferred: VecDeque<DeferredAction>,
     pub watcher: Option<notify::RecommendedWatcher>,
     pub refreshing: bool,
     refresh_pending: bool,
-    pub capture: Arc<capture::CaptureService>,
+    pub capture: Arc<dyn capture::CaptureBackend>,
     pub recording: Option<RecordingUi>,
     countdown: Option<WindowHandle<capture_ui::Countdown>>,
     recorded_while_busy: Option<PathBuf>,
     pub camera: Option<AnyWindowHandle>,
     recording_camera: bool,
+    capture_library_pending: bool,
 }
 
 pub struct RecordingUi {
@@ -589,11 +731,14 @@ impl Gallery {
             zoom: None,
             pan: point(px(0.), px(0.)),
             fit: None,
+            canvas_bounds: None,
             timeline_bounds: None,
             timeline_drag: None,
             blur_span_bounds: None,
             blur_span_drag: None,
             drag: None,
+            selection_drag_controls: None,
+            hover_handle: None,
             selection_drag_bounds: None,
             selection_preview_epoch: 0,
             selection_preview_running: false,
@@ -602,6 +747,14 @@ impl Gallery {
             status: None,
             busy: false,
             clipboard: None,
+            integrations: Arc::new(integration::NativeIntegrations),
+            clipboard_sink: Arc::new(|paths, image| {
+                if image {
+                    media::copy_image(&paths[0])
+                } else {
+                    media::copy_files(paths)
+                }
+            }),
             outbound_drag: false,
             wayland_drag_video: None,
             desktop,
@@ -625,6 +778,8 @@ impl Gallery {
             permission_retry: None,
             input: None,
             after_text: None,
+            text_selecting: false,
+            deferred: VecDeque::new(),
             watcher: None,
             refreshing: false,
             refresh_pending: false,
@@ -634,15 +789,18 @@ impl Gallery {
             recorded_while_busy: None,
             camera: None,
             recording_camera: false,
+            capture_library_pending: false,
         };
-        app.watch_library(window, cx);
-        app.watch_capture(window, cx);
-        app.watch_desktop(desktop_actions, Self::launch_action, window, cx);
-        {
-            let (tx, rx) = std::sync::mpsc::channel();
-            if let Ok(tray) = crate::tray::TrayMount::new(tx) {
-                app.tray = Some(tray);
-                app.watch_desktop(rx, Self::tray_action, window, cx);
+        if !cfg!(test) {
+            app.watch_library(window, cx);
+            app.watch_capture(window, cx);
+            app.watch_desktop(desktop_actions, Self::launch_action, window, cx);
+            {
+                let (tx, rx) = std::sync::mpsc::channel();
+                if let Ok(tray) = crate::tray::TrayMount::new(tx) {
+                    app.tray = Some(tray);
+                    app.watch_desktop(rx, Self::tray_action, window, cx);
+                }
             }
         }
         window.on_window_should_close(cx, |window, cx| {
@@ -720,6 +878,12 @@ impl Gallery {
                     Ok(value) => finish(app, value, window, cx),
                     Err(error) => app.status = Some((error, true)),
                 }
+                if !app.busy {
+                    if let Some(path) = app.recorded_while_busy.take() {
+                        app.open(path, window, cx);
+                    }
+                }
+                app.drain_deferred(window, cx);
                 cx.notify();
             });
         })
@@ -748,6 +912,15 @@ impl Gallery {
             CliAction::OpenUrl(url) => self.receive_graph_callback(url, window, cx),
             _ => {}
         }
+    }
+
+    fn minimize_window(window: &mut Window) {
+        // GPUI's test platform does not implement native minimization. Keep
+        // this OS-only effect outside the controller state-machine tests.
+        #[cfg(not(test))]
+        window.minimize_window();
+        #[cfg(test)]
+        let _ = window;
     }
 
     fn activate(window: &mut Window, cx: &mut App) {
@@ -868,6 +1041,17 @@ impl Gallery {
                         cx.drop_image(image, Some(window));
                     }
                 }
+                let changed = app
+                    .editor()
+                    .filter(|editor| {
+                        !editor.save_error && editor.disk_revision != source_revision(&editor.path)
+                    })
+                    .map(|editor| editor.path.clone());
+                if !app.busy && app.input.is_none() && app.drag.is_none() {
+                    if let Some(path) = changed {
+                        app.open(path, window, cx);
+                    }
+                }
                 if std::mem::take(&mut app.refresh_pending) {
                     app.reload(window, cx);
                 }
@@ -884,7 +1068,18 @@ impl Gallery {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.editor().is_some_and(|editor| editor.save_error)
+            && (self.path() != Some(path.as_path()) || modifiers.control || modifiers.platform)
+        {
+            self.report(
+                "Edits have not been saved. Retry save before switching captures.",
+                cx,
+            );
+            return;
+        }
         if self.busy {
+            self.deferred
+                .push_back(DeferredAction::Select(path, modifiers));
             return;
         }
         window.focus(&self.gallery_focus, cx);
@@ -952,8 +1147,29 @@ impl Gallery {
         }
     }
 
+    fn video_draft_for_path(&self, path: &Path) -> Result<video::VideoDraft, String> {
+        if let Some(active) = self.video().filter(|video| video.path == path) {
+            return Ok(active.draft.current().clone());
+        }
+        Ok(video::VideoDraft::load(path)?.unwrap_or_default())
+    }
+
     pub fn drag_out(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.outbound_drag {
+        if self.busy {
+            self.deferred.push_back(DeferredAction::Drag(path));
+            return;
+        }
+        if self.outbound_drag {
+            return;
+        }
+        if self
+            .input
+            .as_ref()
+            .is_some_and(|input| input.field == Field::Annotation)
+        {
+            self.after_text = Some(AfterText::Drag(path));
+            self.submit_input(window, cx);
+            self.finish_text_action(window, cx);
             return;
         }
         if let Some(editor) = self.editor()
@@ -975,14 +1191,18 @@ impl Gallery {
         }
         if video {
             let directory = self.settings.library_dir.clone();
+            let draft = match self.video_draft_for_path(&path) {
+                Ok(draft) => draft,
+                Err(error) => {
+                    self.report(error, cx);
+                    return;
+                }
+            };
             self.job(
                 "Preparing video…",
                 window,
                 cx,
-                move || {
-                    let draft = video::VideoDraft::load(&path)?.unwrap_or_default();
-                    Output::Video(path, draft, directory).prepare()
-                },
+                move || Output::Video(path, draft, directory).prepare(),
                 |app, path, window, cx| app.begin_drag(path, window, cx),
             );
         } else {
@@ -991,8 +1211,8 @@ impl Gallery {
     }
 
     fn prepare_wayland_video(&mut self, source: PathBuf, window: &Window, cx: &mut Context<Self>) {
-        let draft = match video::VideoDraft::load(&source) {
-            Ok(Some(draft)) if !draft.redactions.is_empty() => draft,
+        let draft = match self.video_draft_for_path(&source) {
+            Ok(draft) if !draft.redactions.is_empty() => draft,
             Ok(_) => return,
             Err(error) => {
                 self.report(error, cx);
@@ -1060,8 +1280,8 @@ impl Gallery {
             .and_then(|extension| extension.to_str())
             .is_some_and(wondershot_core::library::is_video_ext);
         let edited = if is_video {
-            match video::VideoDraft::load(source) {
-                Ok(draft) => draft.filter(|draft| !draft.redactions.is_empty()),
+            match self.video_draft_for_path(source) {
+                Ok(draft) => (!draft.redactions.is_empty()).then_some(draft),
                 Err(error) => {
                     self.report(error, cx);
                     return None;
@@ -1103,7 +1323,7 @@ impl Gallery {
     }
 
     fn begin_drag(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let drag = match native_drag::start(path, window) {
+        let drag = match self.integrations.start_drag(&path, window) {
             Ok(drag) => drag,
             Err(error) => {
                 self.report(error, cx);
@@ -1139,6 +1359,19 @@ impl Gallery {
     }
 
     fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor().is_some_and(|editor| editor.save_error)
+            && self.path() != Some(path.as_path())
+        {
+            self.report(
+                "Edits have not been saved. Retry save before switching captures.",
+                cx,
+            );
+            return;
+        }
+        if self.busy {
+            self.deferred.push_back(DeferredAction::Open(path));
+            return;
+        }
         if self
             .input
             .as_ref()
@@ -1149,7 +1382,11 @@ impl Gallery {
             self.finish_text_action(window, cx);
             return;
         }
-        if self.path() == Some(path.as_path()) {
+        if self.path() == Some(path.as_path())
+            && self.editor().is_none_or(|editor| {
+                editor.disk_revision == source_revision(&path) || editor.save_error
+            })
+        {
             return;
         }
         let video = path
@@ -1173,6 +1410,7 @@ impl Gallery {
         self.selection_preview_epoch = self.selection_preview_epoch.wrapping_add(1);
         self.selection_preview_pending = None;
         self.selection_drag_bounds = None;
+        self.selection_drag_controls = None;
         match self.active.take() {
             Some(Active::Image(editor)) => cx.drop_image(editor.preview, Some(window)),
             Some(Active::Video(video)) => {
@@ -1223,6 +1461,7 @@ impl Gallery {
         match change(document) {
             Ok(true) => {}
             Ok(false) => {
+                self.selection_drag_controls = None;
                 if self.selection_drag_bounds.take().is_some() {
                     self.refresh_editor_preview(window, cx);
                 }
@@ -1244,14 +1483,18 @@ impl Gallery {
                     .render_preview()
                     .map(|pixels| (pixels.dimensions(), media::preview(pixels)));
                 let save = document.autosave_atomic();
-                Ok((document, preview, save))
+                let revision = source_revision(document.path());
+                Ok((document, preview, save, revision))
             },
-            |app, (document, preview, save), window, cx| {
+            |app, (document, preview, save, revision), window, cx| {
                 let editor = app.editor_mut().expect("open editor during save");
                 editor.can_undo = document.can_undo();
                 editor.can_redo = document.can_redo();
                 editor.document = Some(document);
                 editor.save_error = save.is_err();
+                if save.is_ok() {
+                    editor.disk_revision = revision;
+                }
                 match preview {
                     Ok((dims, image)) => {
                         editor.dims = dims;
@@ -1263,6 +1506,8 @@ impl Gallery {
                     app.report(format!("Save failed. {error}"), cx);
                 }
                 app.selection_drag_bounds = None;
+                app.selection_drag_controls = None;
+                app.sync_selection_style();
                 app.reload(window, cx);
                 app.finish_text_action(window, cx);
             },
@@ -1316,8 +1561,62 @@ impl Gallery {
         .detach();
     }
 
-    fn capture_service(settings: &Settings) -> Arc<capture::CaptureService> {
+    fn capture_service(settings: &Settings) -> Arc<dyn capture::CaptureBackend> {
         Arc::new(capture::CaptureService::new(&settings.library_dir))
+    }
+
+    fn receive_capture_event(
+        &mut self,
+        event: capture::CaptureEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            capture::CaptureEvent::RecordingState(state) => match state {
+                capture::RecordingState::Idle => {
+                    self.recording = None;
+                    self.close_recording_camera(cx);
+                    if std::mem::take(&mut self.capture_library_pending) {
+                        self.capture = Self::capture_service(&self.settings);
+                        self.watch_capture(window, cx);
+                    }
+                }
+                capture::RecordingState::Recording { paused } => {
+                    self.recording
+                        .get_or_insert(RecordingUi {
+                            paused,
+                            elapsed: Duration::ZERO,
+                        })
+                        .paused = paused;
+                }
+                _ => {}
+            },
+            capture::CaptureEvent::RecordingTick(text) => {
+                if let Some(recording) = &mut self.recording {
+                    let parts: Vec<_> = text
+                        .trim()
+                        .split(':')
+                        .map(|p| p.parse::<u64>().unwrap_or(0))
+                        .collect();
+                    let seconds = parts.iter().fold(0u64, |time, part| {
+                        time.saturating_mul(60).saturating_add(*part)
+                    });
+                    recording.elapsed = Duration::from_secs(seconds);
+                }
+            }
+            capture::CaptureEvent::RecordingFinished(path) => {
+                self.reload(window, cx);
+                if self.busy {
+                    self.recorded_while_busy = Some(path);
+                } else {
+                    self.open(path, window, cx);
+                }
+                window.activate_window();
+            }
+            capture::CaptureEvent::RecordingFailed(error) => self.report(error, cx),
+            capture::CaptureEvent::Captured(_) => {}
+        }
+        cx.notify();
     }
 
     fn watch_capture(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -1334,47 +1633,7 @@ impl Gallery {
             while let Ok(event) = receiver.recv().await {
                 if entity
                     .update_in(cx, |app, window, cx| {
-                        match event {
-                            capture::CaptureEvent::RecordingState(state) => match state {
-                                capture::RecordingState::Idle => {
-                                    app.recording = None;
-                                    app.close_recording_camera(cx);
-                                }
-                                capture::RecordingState::Recording { paused } => {
-                                    app.recording
-                                        .get_or_insert(RecordingUi {
-                                            paused,
-                                            elapsed: Duration::ZERO,
-                                        })
-                                        .paused = paused;
-                                }
-                                _ => {}
-                            },
-                            capture::CaptureEvent::RecordingTick(text) => {
-                                if let Some(recording) = &mut app.recording {
-                                    let parts: Vec<_> = text
-                                        .trim()
-                                        .split(':')
-                                        .map(|p| p.parse::<u64>().unwrap_or(0))
-                                        .collect();
-                                    let seconds = parts.iter().fold(0u64, |time, part| {
-                                        time.saturating_mul(60).saturating_add(*part)
-                                    });
-                                    recording.elapsed = Duration::from_secs(seconds);
-                                }
-                            }
-                            capture::CaptureEvent::RecordingFinished(path) => {
-                                app.reload(window, cx);
-                                if app.busy {
-                                    app.recorded_while_busy = Some(path);
-                                } else {
-                                    app.open(path, window, cx);
-                                }
-                                window.activate_window();
-                            }
-                            capture::CaptureEvent::RecordingFailed(error) => app.report(error, cx),
-                            capture::CaptureEvent::Captured(_) => {}
-                        }
+                        app.receive_capture_event(event, window, cx);
                         cx.notify();
                     })
                     .is_err()
@@ -1395,7 +1654,7 @@ impl Gallery {
         if self.busy || self.countdown.is_some() {
             return;
         }
-        if !capture::screen_capture_permission_status().granted {
+        if !self.capture.permission().granted {
             self.dialog = Some(Dialog::CapturePermission);
             self.permission_retry = Some(Command::Capture(target));
             window.activate_window();
@@ -1403,7 +1662,7 @@ impl Gallery {
         }
         self.dialog = None;
         self.input = None;
-        window.minimize_window();
+        Self::minimize_window(window);
         let service = self.capture.clone();
         let request = capture::CaptureRequest {
             target,
@@ -1412,6 +1671,7 @@ impl Gallery {
                 + Duration::from_secs(u64::from(self.settings.capture_delay)),
         };
         let copy = self.settings.copy_after_capture;
+        let sink = self.clipboard_sink.clone();
         let effects = wondershot_core::editor::Effects {
             rounded: self.settings.effect_rounded,
             corner_radius: i64::from(self.settings.effect_corner_radius),
@@ -1439,7 +1699,7 @@ impl Gallery {
                 let clipboard = if let Ok(capture::CaptureResult::Captured { path, .. }) = &result
                     && copy
                 {
-                    media::copy_image(path)
+                    sink(&[path.clone()], true)
                 } else {
                     Ok(None)
                 };
@@ -1502,7 +1762,7 @@ impl Gallery {
         if self.busy || self.recording.is_some() || self.countdown.is_some() {
             return;
         }
-        if !capture::screen_capture_permission_status().granted {
+        if !self.capture.permission().granted {
             self.dialog = Some(Dialog::CapturePermission);
             self.permission_retry = Some(Command::Record(target));
             window.activate_window();
@@ -1518,7 +1778,7 @@ impl Gallery {
         }
         let service = self.capture.clone();
         let cursor = self.settings.capture_cursor;
-        window.minimize_window();
+        Self::minimize_window(window);
         self.job(
             "Selecting a recording area…",
             window,
@@ -1554,7 +1814,7 @@ impl Gallery {
             self.start_recording(target, rect, window, cx);
             return;
         }
-        window.minimize_window();
+        Self::minimize_window(window);
         match capture_ui::show_countdown(seconds, window, cx) {
             Ok((countdown, result)) => {
                 self.countdown = Some(countdown);
@@ -1596,7 +1856,7 @@ impl Gallery {
             noise_suppression: self.settings.noise_suppression,
             cursor_halo: self.settings.record_cursor_halo,
         };
-        window.minimize_window();
+        Self::minimize_window(window);
         if !self.settings.camera_device.is_empty() && self.camera.is_none() {
             self.toggle_camera(window, cx);
             self.recording_camera = self.camera.is_some();
@@ -1666,6 +1926,7 @@ impl Gallery {
             field: Field::Annotation,
             title: "Annotation text",
             cursor: value.len(),
+            anchor: None,
             value,
             replace: false,
             annotation: Some(at),
@@ -1723,6 +1984,22 @@ impl Gallery {
         cx.notify();
     }
 
+    fn drain_deferred(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        while !self.busy {
+            let Some(action) = self.deferred.pop_front() else {
+                break;
+            };
+            match action {
+                DeferredAction::Command(command) => self.command(command, window, cx),
+                DeferredAction::Open(path) => self.open(path, window, cx),
+                DeferredAction::Select(path, modifiers) => {
+                    self.select_entry(path, modifiers, window, cx)
+                }
+                DeferredAction::Drag(path) => self.drag_out(path, window, cx),
+            }
+        }
+    }
+
     fn finish_text_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.input.is_some() {
             return;
@@ -1730,6 +2007,7 @@ impl Gallery {
         match self.after_text.take() {
             Some(AfterText::Open(path)) => self.open(path, window, cx),
             Some(AfterText::Command(command)) => self.command(command, window, cx),
+            Some(AfterText::Drag(path)) => self.drag_out(path, window, cx),
             None => {}
         }
     }
@@ -1737,8 +2015,13 @@ impl Gallery {
     fn cancel_selection_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.selection_preview_epoch = self.selection_preview_epoch.wrapping_add(1);
         self.selection_preview_pending = None;
+        self.selection_drag_controls = None;
         if self.selection_drag_bounds.take().is_some() {
-            self.refresh_editor_preview(window, cx);
+            if self.video().is_some() {
+                self.refresh_video_frame(window, cx);
+            } else {
+                self.refresh_editor_preview(window, cx);
+            }
         }
     }
 
@@ -1752,34 +2035,51 @@ impl Gallery {
         self.selection_preview_running = true;
         let epoch = request.epoch;
         let task = cx.background_executor().spawn(async move {
-            request
-                .snapshot
-                .render(request.delta)
-                .map(|(pixels, bounds)| {
-                    let dims = pixels.dimensions();
-                    (media::preview(pixels), dims, bounds)
-                })
+            match request.source {
+                PreviewSource::Image(snapshot, edit) => {
+                    let controls = snapshot.controls(edit);
+                    snapshot.render_edit(edit).map(|(pixels, bounds)| {
+                        let dims = pixels.dimensions();
+                        (media::preview(pixels), dims, bounds, controls)
+                    })
+                }
+                PreviewSource::Video {
+                    path,
+                    position,
+                    draft,
+                    bounds,
+                } => {
+                    let session = video::VideoSession::open(path)?;
+                    let frame = session.decode_frame_at(position)?;
+                    let dims = frame.image.dimensions();
+                    Ok((video_preview(frame, &draft), dims, bounds, None))
+                }
+            }
         });
         cx.spawn_in(window, async move |entity, cx| {
             let result = task.await;
             let _ = entity.update_in(cx, |app, window, cx| {
                 app.selection_preview_running = false;
                 if app.selection_preview_epoch == epoch
-                    && app
-                        .drag
-                        .as_ref()
-                        .is_some_and(|drag| drag.selection_preview.is_some())
+                    && app.drag.as_ref().is_some_and(|drag| {
+                        drag.selection_preview.is_some() || drag.video_adjustment.is_some()
+                    })
                 {
                     match result {
-                        Ok((image, dims, bounds)) => {
+                        Ok((image, dims, bounds, controls)) => {
                             if let Some(editor) = app.editor_mut() {
                                 editor.dims = dims;
                                 cx.drop_image(
                                     std::mem::replace(&mut editor.preview, image),
                                     Some(window),
                                 );
-                                app.selection_drag_bounds = Some(bounds);
+                            } else if let Some(video) = app.video_mut() {
+                                if let Some(old) = video.frame.replace(image) {
+                                    cx.drop_image(old, Some(window));
+                                }
                             }
+                            app.selection_drag_bounds = Some(bounds);
+                            app.selection_drag_controls = controls;
                             cx.notify();
                         }
                         Err(error) => app.report(error, cx),
@@ -1791,6 +2091,44 @@ impl Gallery {
             });
         })
         .detach();
+    }
+
+    fn position_text_cursor(
+        &mut self,
+        position: gpui::Point<Pixels>,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fit) = self.fit else { return };
+        let Some(input) = self
+            .input
+            .as_ref()
+            .filter(|input| input.field == Field::Annotation)
+        else {
+            return;
+        };
+        let Some(document) = self.editor().and_then(|editor| editor.document.as_ref()) else {
+            return;
+        };
+        let Some(cursor) = document.text_cursor_at(
+            input.annotation_item,
+            input.annotation.unwrap_or_default(),
+            &input.value,
+            &self.style,
+            fit.unclamped_image_point(position),
+        ) else {
+            return;
+        };
+        let input = self.input.as_mut().unwrap();
+        if extend {
+            input.anchor.get_or_insert(input.cursor);
+        } else {
+            input.anchor = Some(cursor);
+        }
+        input.replace = false;
+        input.cursor = cursor;
+        self.refresh_editor_preview(window, cx);
     }
 
     pub fn mouse_down(
@@ -1813,6 +2151,8 @@ impl Gallery {
                 )
                 .is_some_and(|(fit, bounds)| fit.rect(bounds).contains(&event.position));
             if inside_text {
+                self.position_text_cursor(event.position, event.modifiers.shift, window, cx);
+                self.text_selecting = true;
                 window.focus(&self.focus, cx);
                 return;
             }
@@ -1829,14 +2169,26 @@ impl Gallery {
         if self.video().is_some_and(|v| !v.draw_blur) {
             return;
         }
-        if self.video().is_none()
+        let controls = self
+            .editor()
+            .and_then(|editor| editor.document.as_ref())
+            .and_then(Document::selection_controls);
+        let handle = controls.and_then(|controls| {
+            interaction::hit_handle(
+                controls,
+                fit.unclamped_image_point(event.position),
+                f64::from(fit.scale),
+            )
+        });
+        if handle.is_none()
+            && self.video().is_none()
             && (self.tool == Tool::Text || (self.tool == Tool::Select && event.click_count >= 2))
         {
             let text = self
                 .editor_mut()
                 .and_then(|editor| editor.document.as_mut())
                 .and_then(|document| {
-                    document.select_at(p);
+                    document.select_at_with_tolerance(p, 6. / f64::from(fit.scale.max(0.001)));
                     document.selected_text()
                 });
             if text.is_some() {
@@ -1845,34 +2197,25 @@ impl Gallery {
             }
         }
         let mut adjustment = None;
-        if self.tool == Tool::Select && self.video().is_none() {
-            let current = self
-                .editor()
-                .and_then(|editor| editor.document.as_ref())
-                .and_then(|document| document.selection_bounds());
-            if let Some(bounds) = current {
-                let [x, y, w, h] = bounds;
-                let near = |target: ImagePoint| {
-                    let d = fit.screen_point(target) - event.position;
-                    f32::from(d.x).abs() <= 8. && f32::from(d.y).abs() <= 8.
-                };
-                let handles = selection_handles(bounds);
-                if let Some(index) = handles.iter().position(|point| near(*point)) {
-                    adjustment = Some(SelectionAdjustment::Resize {
-                        anchor: handles[3 - index],
-                    });
-                } else if near([x + w / 2., y - 18. / f64::from(fit.scale.max(0.001))]) {
-                    adjustment = Some(SelectionAdjustment::Rotate {
-                        center: [x + w / 2., y + h / 2.],
+        if self.video().is_none() {
+            if let Some(document) = self
+                .editor_mut()
+                .and_then(|editor| editor.document.as_mut())
+            {
+                if handle.is_none() {
+                    document.select_at_with_tolerance(p, 6. / f64::from(fit.scale.max(0.001)));
+                }
+                if let Some(bounds) = document.selection_bounds() {
+                    adjustment = Some(SelectionGesture {
+                        handle,
+                        start: fit.unclamped_image_point(event.position),
+                        bounds,
+                        rotation: document.selection_rotation(),
+                        controls,
                     });
                 }
             }
-            if adjustment.is_none()
-                && let Some(editor) = self.editor_mut()
-                && let Some(document) = &mut editor.document
-            {
-                document.select_at(p);
-            }
+            self.sync_selection_style();
         }
         if adjustment.is_none() && !fit.bounds.contains(&event.position) {
             return;
@@ -1906,12 +2249,53 @@ impl Gallery {
         self.selection_preview_epoch = self.selection_preview_epoch.wrapping_add(1);
         self.selection_preview_pending = None;
         self.selection_drag_bounds = None;
+        self.selection_drag_controls = None;
         self.drag = Some(Drag {
             points: vec![p],
             adjustment,
             video_adjustment,
-            selection_preview: None,
+            selection_preview: adjustment
+                .and_then(|_| {
+                    self.editor()
+                        .and_then(|editor| editor.document.as_ref())
+                        .and_then(Document::selection_drag_preview)
+                })
+                .map(Arc::new),
         });
+        cx.notify();
+    }
+
+    pub fn video_selection_bounds(&self) -> Option<[f64; 4]> {
+        let video = self.video()?;
+        if !video.draw_blur {
+            return None;
+        }
+        let blur = video.draft.current().redactions.get(video.selected_blur?)?;
+        if video.position < blur.start || video.position > blur.end {
+            return None;
+        }
+        self.selection_drag_bounds.or(Some([
+            blur.x as f64,
+            blur.y as f64,
+            blur.w as f64,
+            blur.h as f64,
+        ]))
+    }
+
+    pub fn zoom_at(&mut self, position: gpui::Point<Pixels>, ratio: f32, cx: &mut Context<Self>) {
+        let (Some(fit), Some(bounds)) = (self.fit, self.canvas_bounds) else {
+            return;
+        };
+        if self.video().is_some() {
+            return;
+        }
+        let source = fit.unclamped_image_point(position);
+        let scale = (fit.scale * ratio).clamp(0.05, 12.);
+        let centered = Fit::new(bounds, fit.dims, Some(scale), point(px(0.), px(0.)));
+        self.pan = position
+            - point(px(source[0] as f32 * scale), px(source[1] as f32 * scale))
+            - centered.bounds.origin;
+        self.zoom = Some(scale);
         cx.notify();
     }
 
@@ -1921,50 +2305,91 @@ impl Gallery {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.text_selecting {
+            self.position_text_cursor(event.position, true, window, cx);
+            return;
+        }
         if let Some((origin, pan)) = self.panning {
             self.pan = pan + (event.position - origin);
             cx.notify();
         }
-        let mut preview_move = false;
+        let hover = self.fit.and_then(|fit| {
+            self.editor()
+                .and_then(|editor| editor.document.as_ref())
+                .and_then(Document::selection_controls)
+                .and_then(|controls| {
+                    interaction::hit_handle(
+                        controls,
+                        fit.unclamped_image_point(event.position),
+                        f64::from(fit.scale),
+                    )
+                })
+        });
+        let hover = hover.or_else(|| {
+            let bounds = self.video_selection_bounds()?;
+            let fit = self.fit?;
+            let point = fit.unclamped_image_point(event.position);
+            ((point[0] - bounds[0] - bounds[2]).abs() * f64::from(fit.scale) <= 8.
+                && (point[1] - bounds[1] - bounds[3]).abs() * f64::from(fit.scale) <= 8.)
+                .then_some(Handle::Corner(3))
+        });
+        if self.hover_handle != hover {
+            self.hover_handle = hover;
+            cx.notify();
+        }
+        let mut request = None;
         if let (Some(drag), Some(fit)) = (&mut self.drag, self.fit) {
-            let p = fit.image_point(event.position);
+            let p = fit.unclamped_image_point(event.position);
             if drag.points.last() != Some(&p) {
                 drag.points.push(p);
-                preview_move = self.tool == Tool::Select && drag.adjustment.is_none();
+                if let (Some(gesture), Some(snapshot)) = (drag.adjustment, &drag.selection_preview)
+                {
+                    request = Some(SelectionPreviewRequest {
+                        source: PreviewSource::Image(
+                            snapshot.clone(),
+                            gesture.edit(p, event.modifiers.shift),
+                        ),
+                        epoch: self.selection_preview_epoch,
+                    });
+                }
                 cx.notify();
             }
         }
-        if preview_move && self.video().is_none() {
-            if self
-                .drag
-                .as_ref()
-                .is_some_and(|drag| drag.selection_preview.is_none())
-            {
-                let snapshot = self
-                    .editor()
-                    .and_then(|editor| editor.document.as_ref())
-                    .and_then(Document::selection_drag_preview)
-                    .map(Arc::new);
-                if let Some(drag) = &mut self.drag {
-                    drag.selection_preview = snapshot;
-                }
-            }
-            if let Some(drag) = &self.drag
-                && let Some(snapshot) = &drag.selection_preview
-            {
+        if let (Some(drag), Some(fit), Some(video)) = (&self.drag, self.fit, self.video()) {
+            if let Some(adjustment) = drag.video_adjustment {
                 let start = drag.points[0];
                 let end = *drag.points.last().unwrap();
-                self.selection_preview_pending = Some(SelectionPreviewRequest {
-                    snapshot: snapshot.clone(),
-                    delta: [end[0] - start[0], end[1] - start[1]],
-                    epoch: self.selection_preview_epoch,
-                });
-                self.start_selection_preview(window, cx);
+                let bounds = adjustment.bounds(start, end, fit.dims);
+                let mut draft = video.draft.current().clone();
+                if let Some(blur) = draft.redactions.get_mut(adjustment.index) {
+                    (blur.x, blur.y, blur.w, blur.h) = (
+                        bounds[0].round() as i64,
+                        bounds[1].round() as i64,
+                        bounds[2].round() as i64,
+                        bounds[3].round() as i64,
+                    );
+                    request = Some(SelectionPreviewRequest {
+                        source: PreviewSource::Video {
+                            path: video.path.clone(),
+                            position: video.position,
+                            draft,
+                            bounds,
+                        },
+                        epoch: self.selection_preview_epoch,
+                    });
+                }
             }
+        }
+        if let Some(request) = request {
+            self.selection_preview_pending = Some(request);
+            self.start_selection_preview(window, cx);
         }
     }
 
     pub fn mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.text_selecting) {
+            return;
+        }
         let (Some(mut drag), Some(fit)) = (self.drag.take(), self.fit) else {
             return;
         };
@@ -1974,35 +2399,23 @@ impl Gallery {
             drag.points.push(end);
         }
         let rect = normalized_rect(start, end);
-        let live_selection = drag.selection_preview.is_some();
-        if live_selection {
+        if let Some(gesture) = drag.adjustment {
             self.selection_preview_epoch = self.selection_preview_epoch.wrapping_add(1);
             self.selection_preview_pending = None;
-            self.selection_drag_bounds = self
-                .editor()
-                .and_then(|editor| editor.document.as_ref())
-                .and_then(Document::selection_bounds)
-                .map(|[x, y, w, h]| [x + end[0] - start[0], y + end[1] - start[1], w, h]);
-        }
-        if let Some(adjustment) = drag.adjustment {
-            match adjustment {
-                SelectionAdjustment::Resize { anchor } => {
-                    let new = normalized_rect(anchor, end);
-                    if new[2] >= 1. && new[3] >= 1. {
-                        self.edit(window, cx, |document| Ok(document.reshape_selection(new)));
-                    }
-                }
-                SelectionAdjustment::Rotate { center } => {
-                    let raw = (event.position - fit.screen_point(center)) / fit.scale.max(0.001);
-                    let degrees =
-                        f64::from(f32::from(raw.y).atan2(f32::from(raw.x))).to_degrees() + 90.;
-                    self.edit(window, cx, |document| {
-                        Ok(document.set_selection_rotation(degrees))
-                    });
-                }
-            }
+            let edit = gesture.edit(
+                fit.unclamped_image_point(event.position),
+                event.modifiers.shift,
+            );
+            self.edit(window, cx, |document| {
+                Ok(document.apply_selection_edit(edit))
+            });
             cx.notify();
             return;
+        }
+        if drag.video_adjustment.is_some() {
+            self.selection_preview_epoch = self.selection_preview_epoch.wrapping_add(1);
+            self.selection_preview_pending = None;
+            self.selection_drag_bounds = None;
         }
         if let Some(active) = self.video_mut() {
             if let Some(adjustment) = drag.video_adjustment {
@@ -2030,7 +2443,7 @@ impl Gallery {
         match tool {
             Tool::Select => {
                 let delta = [end[0] - start[0], end[1] - start[1]];
-                if live_selection || delta.iter().any(|v| v.abs() >= 1.) {
+                if delta.iter().any(|v| v.abs() >= 1.) {
                     self.edit(window, cx, |document| {
                         Ok(document.translate_selection(delta))
                     });
@@ -2063,6 +2476,7 @@ impl Gallery {
     }
 
     fn ai(&mut self, tool: AiTool, window: &mut Window, cx: &mut Context<Self>) {
+        let services = self.integrations.clone();
         let Some(editor) = self.editor() else { return };
         let path = editor.path.clone();
         let settings = self.settings.clone();
@@ -2075,7 +2489,7 @@ impl Gallery {
             label,
             window,
             cx,
-            move || integration::edit_with_ai(tool, &path, &settings),
+            move || services.edit_with_ai(tool, &path, &settings),
             |app, output, window, cx| {
                 app.edit(window, cx, |document| match output {
                     AiOutput::Redactions(items) => {
@@ -2146,17 +2560,37 @@ impl Gallery {
     fn copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let selected = self.selected_paths();
         let output = self.output();
-        if selected.len() <= 1 && output.is_none() {
+        if output.is_none()
+            && (selected.len() <= 1
+                || self
+                    .path()
+                    .is_some_and(|path| selected.iter().any(|p| p == path)))
+        {
             self.report("Save the current edits before copying", cx);
             return;
         }
+        let active_path = self.path().map(Path::to_path_buf);
+        let library = self.settings.library_dir.clone();
+        let sink = self.clipboard_sink.clone();
         self.job(
             "Copying…",
             window,
             cx,
             move || {
                 if selected.len() > 1 {
-                    return media::copy_files(&selected);
+                    let mut active = output;
+                    let mut prepared = Vec::with_capacity(selected.len());
+                    for path in selected {
+                        let output = if active_path.as_ref() == Some(&path) {
+                            active
+                                .take()
+                                .ok_or("Save the current edits before copying")?
+                        } else {
+                            Output::for_path(path, library.clone())?
+                        };
+                        prepared.push(output.prepare()?);
+                    }
+                    return sink(&prepared, false);
                 }
                 let path = output.expect("available output").prepare()?;
                 if path
@@ -2164,9 +2598,9 @@ impl Gallery {
                     .and_then(|ext| ext.to_str())
                     .is_some_and(wondershot_core::library::is_image_ext)
                 {
-                    media::copy_image(&path)
+                    sink(&[path], true)
                 } else {
-                    media::copy_files(&[path])
+                    sink(&[path], false)
                 }
             },
             |app, clipboard, _, _| {
@@ -2217,8 +2651,9 @@ impl Gallery {
     }
 
     fn share_output(&mut self, output: Output, window: &Window, cx: &mut Context<Self>) {
+        let services = self.integrations.clone();
         let settings = self.settings.clone();
-        let provider = share::default_provider(&settings);
+        let provider = services.default_provider(&settings);
         if provider.is_empty() {
             self.resume_share = Some(output);
             self.open_settings(SettingsTab::Sharing);
@@ -2231,13 +2666,14 @@ impl Gallery {
             cx,
             move || {
                 let path = output.prepare()?;
-                share::share_file(&settings, &path.to_string_lossy(), &provider)
+                services.share_file(&settings, &path.to_string_lossy(), &provider)
             },
             |app, link, _, cx| app.copy_share_link(link, cx),
         );
     }
 
     fn auto_share_capture(&mut self, path: PathBuf, window: &Window, cx: &mut Context<Self>) {
+        let services = self.integrations.clone();
         let settings = self.settings.clone();
         if !settings
             .extra
@@ -2247,8 +2683,8 @@ impl Gallery {
             return;
         }
         let task = cx.background_executor().spawn(async move {
-            let provider = share::default_provider(&settings);
-            share::share_file(&settings, &path.to_string_lossy(), &provider)
+            let provider = services.default_provider(&settings);
+            services.share_file(&settings, &path.to_string_lossy(), &provider)
         });
         cx.spawn_in(window, async move |entity, cx| {
             let result = task.await;
@@ -2261,7 +2697,7 @@ impl Gallery {
     }
 
     fn copy_share_link(&mut self, link: String, cx: &mut Context<Self>) {
-        if !wondershot_core::clipboard::copy_text(&link).unwrap_or(false) {
+        if !self.integrations.copy_text(&link) {
             cx.write_to_clipboard(ClipboardItem::new_string(link));
         }
         self.status = Some(("Link copied".into(), false));
@@ -2301,14 +2737,15 @@ impl Gallery {
             return;
         };
         let attempt = self.graph_attempt;
+        let services = self.integrations.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { integration::finish_graph_interactive_auth(&auth, &url) });
+            .spawn(async move { services.finish_graph_auth(&auth, &url) });
         cx.spawn_in(window, async move |entity, cx| {
             let result = task.await;
             let _ = entity.update_in(cx, |app, window, cx| {
                 if app.graph_attempt == attempt {
-                    match result.and_then(wondershot_core::graph::GraphConnection::save) {
+                    match result.and_then(|connection| connection.save()) {
                         Ok(account) => {
                             app.graph_account = Some(account);
                             app.settings_message =
@@ -2325,17 +2762,19 @@ impl Gallery {
     }
 
     fn connect_graph_device(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        use wondershot_core::graph;
+        let services = self.integrations.clone();
+        let requester = services.clone();
         let client = integration::graph_client_id(self.ui_settings());
         let request_client = client.clone();
         self.graph_auth = None;
+        self.graph_code = None;
         self.graph_attempt = self.graph_attempt.wrapping_add(1);
         let attempt = self.graph_attempt;
         self.job(
             "Connecting to Microsoft…",
             window,
             cx,
-            move || graph::request_device_code(&request_client),
+            move || requester.graph_device_code(&request_client),
             move |app, response, window, cx| {
                 let pair = response["device_code"]
                     .as_str()
@@ -2368,18 +2807,9 @@ impl Gallery {
                         }
                         let auth_client = client.clone();
                         let auth_code = device_code.clone();
+                        let polling = services.clone();
                         let result = executor
-                            .spawn(async move {
-                                let Some(tokens) = graph::poll_token(&auth_client, &auth_code)?
-                                else {
-                                    return Ok(None);
-                                };
-                                let token = tokens["access_token"]
-                                    .as_str()
-                                    .ok_or("Microsoft returned no access token")?;
-                                let account = graph::whoami(token)?;
-                                Ok::<_, String>(Some((tokens, account)))
-                            })
+                            .spawn(async move { polling.graph_poll(&auth_client, &auth_code) })
                             .await;
                         match result {
                             Ok(None) => {}
@@ -2391,7 +2821,9 @@ impl Gallery {
                                     app.graph_code = None;
                                     match result {
                                         Ok(Some((tokens, account))) => {
-                                            match graph::save_tokens(&tokens, &client, &account) {
+                                            match services
+                                                .graph_save_tokens(&tokens, &client, &account)
+                                            {
                                                 Ok(()) => app.graph_account = Some(account),
                                                 Err(error) => app.report(error, cx),
                                             }
@@ -2436,13 +2868,14 @@ impl Gallery {
     }
 
     fn trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let services = self.integrations.clone();
         let paths = self.selected_paths();
         self.job(
             "Moving to Trash…",
             window,
             cx,
             move || {
-                media::trash(&paths)?;
+                services.trash(&paths)?;
                 Ok(paths)
             },
             |app, paths, window, cx| {
@@ -3044,6 +3477,12 @@ impl Gallery {
         }
     }
 
+    fn sync_selection_style(&mut self) {
+        if let Some(document) = self.editor().and_then(|editor| editor.document.as_ref()) {
+            self.style = document.selection_style(&self.style);
+        }
+    }
+
     fn apply_style(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let style = self.style.clone();
         self.edit(window, cx, |document| {
@@ -3084,7 +3523,7 @@ impl Gallery {
         self.settings_message = None;
         self.dialog = Some(Dialog::Settings(tab));
         if tab == SettingsTab::Sharing {
-            self.graph_account = Some(wondershot_core::graph::connected_account());
+            self.graph_account = Some(self.integrations.graph_account());
             self.sharepoint_mode = self
                 .ui_settings()
                 .extra
@@ -3094,9 +3533,10 @@ impl Gallery {
     }
 
     fn load_devices(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let services = self.integrations.clone();
         let task = cx
             .background_executor()
-            .spawn(async { integration::media_devices() });
+            .spawn(async move { services.media_devices() });
         cx.spawn_in(window, async move |entity, cx| {
             let result = task.await;
             let _ = entity.update_in(cx, |app, _, cx| {
@@ -3108,6 +3548,7 @@ impl Gallery {
     }
 
     fn find_sharepoint_sites(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let services = self.integrations.clone();
         let query = self.sharepoint_query.trim().to_owned();
         if query.is_empty() {
             self.settings_message = Some(("Enter a SharePoint site name.".into(), true));
@@ -3121,7 +3562,7 @@ impl Gallery {
             "Searching SharePoint…",
             window,
             cx,
-            move || Ok(integration::sharepoint_sites(&query)),
+            move || Ok(services.sharepoint_sites(&query)),
             |app, result, _, _| match result {
                 Ok(sites) => {
                     app.settings_message =
@@ -3134,6 +3575,7 @@ impl Gallery {
     }
 
     fn choose_sharepoint_site(&mut self, site: String, window: &Window, cx: &mut Context<Self>) {
+        let services = self.integrations.clone();
         self.sharepoint_site = Some(site.clone());
         self.sharepoint_drives.clear();
         self.settings_message = Some(("Loading document libraries…".into(), false));
@@ -3141,7 +3583,7 @@ impl Gallery {
             "Loading document libraries…",
             window,
             cx,
-            move || Ok(integration::sharepoint_site_drives(&site)),
+            move || Ok(services.sharepoint_site_drives(&site)),
             |app, result, _, _| match result {
                 Ok(drives) => {
                     app.settings_message = drives
@@ -3181,7 +3623,7 @@ impl Gallery {
             self.settings_message = Some(("Choose a capture folder".into(), true));
             return;
         }
-        if self.resume_share.is_some() && share::default_provider(draft).is_empty() {
+        if self.resume_share.is_some() && self.integrations.default_provider(draft).is_empty() {
             self.settings_message =
                 Some(("Complete the settings for a sharing provider.".into(), true));
             return;
@@ -3219,9 +3661,13 @@ impl Gallery {
             Theme::LIGHT
         };
         if previous.library_dirs() != self.settings.library_dirs() {
-            if previous.library_dir != self.settings.library_dir && self.recording.is_none() {
-                self.capture = Self::capture_service(&self.settings);
-                self.watch_capture(window, cx);
+            if previous.library_dir != self.settings.library_dir {
+                if self.recording.is_none() {
+                    self.capture = Self::capture_service(&self.settings);
+                    self.watch_capture(window, cx);
+                } else {
+                    self.capture_library_pending = true;
+                }
             }
             self.watch_library(window, cx);
             self.reload(window, cx);
@@ -3270,7 +3716,22 @@ impl Gallery {
         }
     }
 
+    pub fn setting_supported(setting: Setting) -> bool {
+        !matches!(setting, Setting::PinOnTop)
+            && !(cfg!(target_os = "macos")
+                && matches!(setting, Setting::CursorHalo | Setting::NoiseSuppression))
+    }
+
     fn toggle_setting(&mut self, setting: Setting, cx: &mut Context<Self>) {
+        if !Self::setting_supported(setting) {
+            self.settings_message = Some((
+                "This setting is not supported on this platform".into(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+
         let value = !self.setting(setting);
         let settings = self.ui_settings_mut();
         match setting {
@@ -3375,6 +3836,7 @@ impl Gallery {
             field,
             title,
             cursor: value.len(),
+            anchor: None,
             value,
             replace: true,
             annotation: None,
@@ -3578,6 +4040,7 @@ impl Gallery {
             }
         }
         let label = self.settings.camera_device.clone();
+        let services = self.integrations.clone();
         let origin = window.window_bounds().get_bounds().origin + point(px(28.), px(110.));
         let options = WindowOptions {
             titlebar: None,
@@ -3592,7 +4055,7 @@ impl Gallery {
             ..Default::default()
         };
         match cx.open_window(options, |window, cx| {
-            cx.new(|cx| Camera::open(label, window, cx))
+            cx.new(|cx| Camera::open(label, services, window, cx))
         }) {
             Ok(handle) => self.camera = Some(handle.into()),
             Err(error) => self.report(error.to_string(), cx),
@@ -3610,7 +4073,27 @@ impl Gallery {
             self.finish_text_action(window, cx);
             return;
         }
+        if self.editor().is_some_and(|editor| editor.save_error)
+            && matches!(
+                command,
+                Command::CloseWindow
+                    | Command::Quit
+                    | Command::Trash
+                    | Command::Import
+                    | Command::Capture(_)
+                    | Command::Record(_)
+                    | Command::RecordToggle
+                    | Command::Ai(_)
+            )
+        {
+            self.report(
+                "Edits have not been saved. Retry save before continuing.",
+                cx,
+            );
+            return;
+        }
         if self.busy && !matches!(command, Command::CloseDialog | Command::More) {
+            self.deferred.push_back(DeferredAction::Command(command));
             return;
         }
         if !matches!(command, Command::More | Command::ColorMenu) {
@@ -3621,9 +4104,9 @@ impl Gallery {
             Command::Capture(target) => self.take_capture(target, window, cx),
             Command::RequestCapturePermission | Command::RefreshCapturePermission => {
                 let permission = if matches!(command, Command::RequestCapturePermission) {
-                    capture::request_screen_capture_permission()
+                    self.capture.request_permission()
                 } else {
-                    capture::screen_capture_permission_status()
+                    self.capture.permission()
                 };
                 if permission.granted
                     && let Some(retry) = self.permission_retry.take()
@@ -3635,7 +4118,7 @@ impl Gallery {
                 }
             }
             Command::OpenCapturePermissionSettings => {
-                if let Err(error) = capture::open_screen_capture_permission_settings() {
+                if let Err(error) = self.capture.open_permission_settings() {
                     self.report(error.to_string(), cx);
                 }
             }
@@ -3793,6 +4276,7 @@ impl Gallery {
             }
             Command::Copy => self.copy(window, cx),
             Command::SaveAs => self.save_as(window, cx),
+            Command::RetrySave => self.edit(window, cx, |_| Ok(true)),
             Command::DismissQuick => self.quick_actions = None,
             Command::ConnectGraph => {
                 self.submit_input(window, cx);
@@ -3806,7 +4290,7 @@ impl Gallery {
                 self.graph_attempt = self.graph_attempt.wrapping_add(1);
                 self.graph_auth = None;
                 self.graph_code = None;
-                wondershot_core::graph::disconnect();
+                self.integrations.graph_disconnect();
                 self.graph_account = Some(String::new());
             }
             Command::CopyGraphCode => {
@@ -3817,12 +4301,13 @@ impl Gallery {
             Command::TestAiConnection => {
                 self.submit_input(window, cx);
                 let settings = self.ui_settings().clone();
+                let services = self.integrations.clone();
                 self.settings_message = Some(("Testing connection…".into(), false));
                 self.job(
                     "Testing connection…",
                     window,
                     cx,
-                    move || Ok(integration::test_ai_connection(&settings)),
+                    move || Ok(services.test_ai_connection(&settings)),
                     |app, result, _, _| {
                         app.settings_message = Some(match result {
                             Ok(message) => (message, false),
@@ -3850,7 +4335,7 @@ impl Gallery {
             Command::UseSharePoint => self.sharepoint_mode = true,
             Command::Reveal => {
                 if let Some(path) = self.path() {
-                    if let Err(error) = media::reveal(path) {
+                    if let Err(error) = self.integrations.reveal(path) {
                         self.report(error, cx);
                     }
                 }
@@ -3986,7 +4471,7 @@ impl Gallery {
                     if cfg!(target_os = "macos") {
                         cx.hide();
                     } else {
-                        window.minimize_window();
+                        Self::minimize_window(window);
                     }
                 } else if self.recording.is_none() {
                     if let Some(countdown) = self.countdown.take() {
@@ -3995,7 +4480,7 @@ impl Gallery {
                     if let Some(camera) = self.camera.take() {
                         let _ = camera.update(cx, |_, window, _| window.remove_window());
                     }
-                    cx.quit();
+                    self.integrations.quit(cx);
                 } else {
                     self.report("Stop the recording before closing WonderShot", cx);
                 }
@@ -4026,6 +4511,7 @@ impl Gallery {
             match key {
                 "escape" => {
                     self.input = None;
+                    self.text_selecting = false;
                 }
                 "enter"
                     if self
@@ -4048,9 +4534,18 @@ impl Gallery {
                 _ => {
                     let input = self.input.as_mut().expect("input dialog");
                     match (command, key) {
-                        (true, "a") => input.replace = true,
-                        (true, "c" | "x") if input.replace && !input.field.secret() => {
-                            cx.write_to_clipboard(ClipboardItem::new_string(input.value.clone()));
+                        (true, "a") => {
+                            input.replace = true;
+                            input.anchor = Some(0);
+                            input.cursor = input.value.len();
+                        }
+                        (true, "c" | "x")
+                            if input.selection_range().is_some() && !input.field.secret() =>
+                        {
+                            let range = input.selection_range().unwrap();
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                input.value[range].to_string(),
+                            ));
                             if key == "x" {
                                 input.delete(true);
                             }
@@ -4066,16 +4561,14 @@ impl Gallery {
                                 }
                             }
                         }
-                        (_, "left" | "right" | "home" | "end") => {
-                            let selected = std::mem::take(&mut input.replace);
-                            input.cursor = match key {
-                                "home" => 0,
-                                "end" => input.value.len(),
-                                "left" if selected => 0,
-                                "right" if selected => input.value.len(),
-                                "left" => input.left(),
-                                _ => input.right(),
-                            };
+                        (_, "left" | "right" | "home" | "end" | "up" | "down") => {
+                            input.navigate(
+                                key,
+                                stroke.modifiers.alt
+                                    || (!cfg!(target_os = "macos") && stroke.modifiers.control),
+                                command,
+                                stroke.modifiers.shift,
+                            );
                         }
                         (_, "backspace" | "delete") => input.delete(key == "backspace"),
                         (false, "enter") if input.field == Field::Annotation => input.insert("\n"),
@@ -4172,12 +4665,29 @@ impl Gallery {
     }
 }
 
+fn source_revision(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let metadata = fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
+}
+
 enum Output {
     Disk(PathBuf),
     Video(PathBuf, video::VideoDraft, String),
 }
 
 impl Output {
+    fn for_path(path: PathBuf, library: String) -> Result<Self, String> {
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(wondershot_core::library::is_video_ext)
+        {
+            let draft = video::VideoDraft::load(&path)?.unwrap_or_default();
+            Ok(Self::Video(path, draft, library))
+        } else {
+            Ok(Self::Disk(path))
+        }
+    }
     fn prepare(self) -> Result<PathBuf, String> {
         match self {
             Output::Video(path, draft, library) if !draft.redactions.is_empty() => {
@@ -4366,11 +4876,16 @@ struct Camera {
 }
 
 impl Camera {
-    fn open(label: String, window: &Window, cx: &mut Context<Self>) -> Self {
+    fn open(
+        label: String,
+        services: Arc<dyn integration::IntegrationBackend>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |entity, cx| {
             let open = executor
-                .spawn(async move { wondershot_core::camera::open(&label) })
+                .spawn(async move { services.open_camera(&label) })
                 .await;
             let mut stream = match open {
                 Ok(stream) => stream,
@@ -4386,7 +4901,7 @@ impl Camera {
                 let (returned, frame) = executor
                     .spawn(async move {
                         let frame = stream
-                            .next_jpeg_timeout(300)
+                            .next_frame(300)
                             .and_then(|jpeg| image::load_from_memory(&jpeg).ok())
                             .map(|image| {
                                 media::render_image(image.thumbnail(440, 440).into_rgba8())
@@ -4452,3 +4967,7 @@ impl Render for Camera {
             })
     }
 }
+
+#[cfg(test)]
+#[path = "acceptance_tests.rs"]
+mod acceptance_tests;

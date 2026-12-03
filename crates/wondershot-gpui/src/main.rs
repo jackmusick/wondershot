@@ -6,6 +6,7 @@ mod desktop;
 mod desktop_cli;
 mod document;
 mod integration;
+mod interaction;
 mod media;
 mod native_drag;
 mod theme;

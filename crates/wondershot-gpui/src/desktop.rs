@@ -150,6 +150,17 @@ pub struct DesktopIntegration {
 }
 
 impl DesktopIntegration {
+    #[cfg(test)]
+    pub fn for_test(config: &Path) -> Self {
+        Self {
+            state: DesktopState::for_config(config).unwrap(),
+            actions: None,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            listener_thread: None,
+            hotkey: None,
+        }
+    }
+
     /// Bind the endpoint, or forward `initial_action` to the current owner.
     /// The ownership race is safe: an occupied endpoint is always probed before
     /// stale cleanup, and cleanup is permitted only under the private runtime
@@ -254,6 +265,9 @@ impl DesktopIntegration {
     /// registration fails. On Wayland this returns `Unavailable` so callers can
     /// show the system-shortcut guidance without treating it as an app failure.
     pub fn update_capture_hotkey(&self, shortcut: &str) -> HotkeyStatus {
+        if let Err(error) = parse_hotkey(shortcut) {
+            return HotkeyStatus::Rejected(error);
+        }
         match self.hotkey.as_ref() {
             Some(hotkey) => hotkey.update(shortcut),
             None => hotkey_unavailable_status(),

@@ -119,13 +119,41 @@ pub struct SelectionDragPreview {
     selection: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SelectionEdit {
+    Move(Point),
+    Resize(Rect),
+    Rotate(f64),
+    Endpoint(usize, Point),
+    ResizeLocal {
+        size: Point,
+        anchor: Point,
+        corner: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SelectionControls {
+    Box(Rect),
+    Endpoints([Point; 2]),
+    MoveOnly(Rect),
+    Quad { corners: [Point; 4], uniform: bool },
+}
+
 impl SelectionDragPreview {
     pub fn render(&self, delta: Point) -> Result<(RgbaImage, Rect), String> {
-        if !delta.iter().all(|value| value.is_finite()) {
-            return Err("Invalid drag position".into());
-        }
+        self.render_edit(SelectionEdit::Move(delta))
+    }
+
+    pub fn controls(&self, edit: SelectionEdit) -> Option<SelectionControls> {
         let mut selected = self.items[self.selection].clone();
-        translate_item(&mut selected, delta);
+        apply_selection_edit(&mut selected, edit).ok()?;
+        item_controls(&selected)
+    }
+
+    pub fn render_edit(&self, edit: SelectionEdit) -> Result<(RgbaImage, Rect), String> {
+        let mut selected = self.items[self.selection].clone();
+        apply_selection_edit(&mut selected, edit)?;
         let bounds = item_bounds(&selected).ok_or("Selection bounds are unavailable")?;
         let mut image = self.base.clone();
         for (index, item) in self.items.iter().enumerate() {
@@ -468,6 +496,66 @@ impl Document {
         Ok((bounds, caret, f64::from(line_height)))
     }
 
+    pub fn text_cursor_at(
+        &self,
+        index: Option<usize>,
+        at: Point,
+        text: &str,
+        style: &EditStyle,
+        point: Point,
+    ) -> Option<usize> {
+        let draft = self.draft_text_item(index, at, text, style).ok()?;
+        let transform = transform(&draft);
+        let point = untransformed(point, transform);
+        text.char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(text.len()))
+            .filter_map(|cursor| {
+                let (_, caret, height) = self
+                    .text_draft_geometry(index, at, text, cursor, style)
+                    .ok()?;
+                let caret = untransformed(caret, transform);
+                let score = (point[1] - caret[1] - height / 2.).abs() * 10000.
+                    + (point[0] - caret[0]).abs();
+                Some((cursor, score))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(cursor, _)| cursor)
+    }
+
+    pub fn text_selection_quads(
+        &self,
+        index: Option<usize>,
+        at: Point,
+        text: &str,
+        range: std::ops::Range<usize>,
+        style: &EditStyle,
+    ) -> Result<Vec<[Point; 4]>, String> {
+        let draft = self.draft_text_item(index, at, text, style)?;
+        let transform = transform(&draft);
+        text.char_indices()
+            .filter(|(i, _)| range.contains(i))
+            .map(|(i, c)| {
+                let (_, start, height) = self.text_draft_geometry(index, at, text, i, style)?;
+                let (_, end, _) =
+                    self.text_draft_geometry(index, at, text, i + c.len_utf8(), style)?;
+                let (start, end) = (
+                    untransformed(start, transform),
+                    untransformed(end, transform),
+                );
+                let width = if c == '\n' {
+                    height * 0.4
+                } else {
+                    (end[0] - start[0]).abs().max(1.)
+                };
+                Ok(
+                    crate::interaction::corners([start[0], start[1], width, height])
+                        .map(|p| transformed(p, transform)),
+                )
+            })
+            .collect()
+    }
+
     pub fn text_draft_preview(
         &self,
         index: Option<usize>,
@@ -494,12 +582,16 @@ impl Document {
     }
 
     pub fn select_at(&mut self, point: Point) -> Option<usize> {
+        self.select_at_with_tolerance(point, 3.)
+    }
+
+    pub fn select_at_with_tolerance(&mut self, point: Point, tolerance: f64) -> Option<usize> {
         self.selection = self
             .items
             .iter()
             .enumerate()
             .rev()
-            .find_map(|(index, item)| point_in_bounds(point, item_bounds(item)?).then_some(index));
+            .find_map(|(index, item)| item_hit(item, point, tolerance).then_some(index));
         self.selection
     }
 
@@ -522,16 +614,82 @@ impl Document {
         })
     }
 
-    pub fn translate_selection(&mut self, delta: Point) -> bool {
+    pub fn selection_controls(&self) -> Option<SelectionControls> {
+        item_controls(self.items.get(self.selection?)?)
+    }
+
+    pub fn selection_style(&self, defaults: &EditStyle) -> EditStyle {
+        let mut style = defaults.clone();
+        let Some(item) = self.selection.and_then(|index| self.items.get(index)) else {
+            return style;
+        };
+        match item {
+            Item::Arrow { color, width, .. }
+            | Item::Line { color, width, .. }
+            | Item::Ellipse { color, width, .. }
+            | Item::Freehand { color, width, .. } => {
+                style.color = color.clone();
+                style.width = *width;
+            }
+            Item::Rect {
+                color, width, fill, ..
+            } => {
+                style.color = color.clone();
+                style.width = *width;
+                style.fill = fill.clone();
+            }
+            Item::Highlight { color, .. } => {
+                style.color = normalize_color(color).unwrap_or(color.clone())
+            }
+            Item::Text {
+                text,
+                color,
+                family,
+                point_size,
+                bold,
+                text_width,
+                align,
+                ..
+            } => {
+                style.text = text.clone();
+                style.color = color.clone();
+                style.family = family.clone();
+                style.point_size = *point_size;
+                style.bold = *bold;
+                style.text_width = *text_width;
+                style.align = align.clone();
+            }
+            Item::Step { color, radius, .. } => {
+                style.color = color.clone();
+                style.radius = *radius;
+            }
+            Item::Blur { radius, .. } => style.blur_radius = *radius,
+            Item::Pixelate { block, .. } => style.pixelate_block = *block,
+        }
+        style
+    }
+
+    pub fn selection_rotation(&self) -> f64 {
+        self.selection
+            .and_then(|index| self.items.get(index))
+            .map_or(0., |item| transform(item).rotation)
+    }
+
+    pub fn apply_selection_edit(&mut self, edit: SelectionEdit) -> bool {
         let Some(index) = self.selection else {
             return false;
         };
-        if !delta.iter().all(|v| v.is_finite()) || delta.iter().all(|v| v.abs() <= f64::EPSILON) {
+        let mut item = self.items[index].clone();
+        if apply_selection_edit(&mut item, edit).is_err() || item == self.items[index] {
             return false;
         }
         self.push_history();
-        translate_item(&mut self.items[index], delta);
+        self.items[index] = item;
         true
+    }
+
+    pub fn translate_selection(&mut self, delta: Point) -> bool {
+        self.apply_selection_edit(SelectionEdit::Move(delta))
     }
 
     pub fn delete_selection(&mut self) -> bool {
@@ -562,55 +720,11 @@ impl Document {
     /// lets the view use arbitrary resize handles without reimplementing item
     /// geometry or producing a history entry for each handle motion.
     pub fn reshape_selection(&mut self, target: Rect) -> bool {
-        let Some(index) = self.selection else {
-            return false;
-        };
-        let Some(current) = self.items.get(index).and_then(item_bounds) else {
-            return false;
-        };
-        if !target.iter().all(|value| value.is_finite())
-            || target[2] <= 0.0
-            || target[3] <= 0.0
-            || current[2] <= f64::EPSILON
-            || current[3] <= f64::EPSILON
-        {
-            return false;
-        }
-        self.push_history();
-        // Stroke widths do not scale with the geometry in the sidecar model.
-        // Iterate the actual rendered bounds so box handles target the same
-        // extent the user sees, including a centered stroke.
-        for _ in 0..8 {
-            let Some(bounds) = item_bounds(&self.items[index]) else {
-                break;
-            };
-            if bounds[2] <= f64::EPSILON || bounds[3] <= f64::EPSILON {
-                break;
-            }
-            scale_item(
-                &mut self.items[index],
-                [target[2] / bounds[2], target[3] / bounds[3]],
-            );
-        }
-        if let Some(reshaped) = item_bounds(&self.items[index]) {
-            translate_item(
-                &mut self.items[index],
-                [target[0] - reshaped[0], target[1] - reshaped[1]],
-            );
-        }
-        true
+        self.apply_selection_edit(SelectionEdit::Resize(target))
     }
 
     pub fn set_selection_rotation(&mut self, degrees: f64) -> bool {
-        let Some(index) = self.selection else {
-            return false;
-        };
-        if !degrees.is_finite() {
-            return false;
-        }
-        self.push_history();
-        transform_mut(&mut self.items[index]).rotation = degrees;
-        true
+        self.apply_selection_edit(SelectionEdit::Rotate(degrees))
     }
 
     /// Apply the color, width, fill, and text settings that are meaningful for
@@ -619,8 +733,13 @@ impl Document {
         let Some(index) = self.selection else {
             return false;
         };
+        let mut item = self.items[index].clone();
+        apply_style(&mut item, style);
+        if item == self.items[index] {
+            return false;
+        }
         self.push_history();
-        apply_style(&mut self.items[index], style);
+        self.items[index] = item;
         true
     }
 
@@ -1164,8 +1283,8 @@ fn render_item(image: &mut RgbaImage, item: &Item) -> Result<(), String> {
             let width = text.chars().count() as f64 * (size * 0.72);
             let t = Transform {
                 pos: [center[0] - width / 2.0, center[1] - size * 0.5],
-                rotation: 0.0,
-                origin: [0.0, 0.0],
+                rotation: transform.rotation,
+                origin: [width / 2., size / 2.],
             };
             draw_text(
                 image,
@@ -1366,11 +1485,288 @@ fn item_bounds(item: &Item) -> Option<Rect> {
     }
 }
 
+fn segment_distance(p: Point, a: Point, b: Point) -> f64 {
+    let delta = [b[0] - a[0], b[1] - a[1]];
+    let len = delta[0] * delta[0] + delta[1] * delta[1];
+    let t = if len <= f64::EPSILON {
+        0.
+    } else {
+        ((p[0] - a[0]) * delta[0] + (p[1] - a[1]) * delta[1]) / len
+    }
+    .clamp(0., 1.);
+    distance(p, [a[0] + t * delta[0], a[1] + t * delta[1]])
+}
+
+fn item_hit(item: &Item, point: Point, tolerance: f64) -> bool {
+    if !valid_point(point) {
+        return false;
+    }
+    match item {
+        Item::Arrow {
+            p1,
+            p2,
+            width,
+            transform,
+            ..
+        }
+        | Item::Line {
+            p1,
+            p2,
+            width,
+            transform,
+            ..
+        } => {
+            let a = transformed(*p1, transform);
+            let b = transformed(*p2, transform);
+            segment_distance(point, a, b) <= tolerance.max(*width as f64 / 2.)
+                || matches!(item, Item::Arrow { .. })
+                    && distance(point, b) <= (*width as f64 * 3.).max(8.)
+        }
+        Item::Freehand {
+            points,
+            width,
+            transform,
+            ..
+        } => {
+            let p = untransformed(point, transform);
+            points.windows(2).any(|pair| {
+                segment_distance(p, pair[0], pair[1]) <= tolerance.max(*width as f64 / 2.)
+            }) || points
+                .first()
+                .is_some_and(|start| distance(p, *start) <= tolerance.max(*width as f64 / 2.))
+        }
+        Item::Rect {
+            rect,
+            width,
+            fill,
+            transform,
+            ..
+        } => {
+            let p = untransformed(point, transform);
+            if fill.is_some() && point_in_bounds(p, *rect) {
+                return true;
+            }
+            let pad = tolerance.max(*width as f64 / 2.);
+            let corners = crate_corners(*rect);
+            (0..4).any(|i| segment_distance(p, corners[i], corners[(i + 1) % 4]) <= pad)
+        }
+        Item::Ellipse {
+            rect,
+            width,
+            transform,
+            ..
+        } => {
+            let p = untransformed(point, transform);
+            crate::interaction::ellipse_points(*rect)
+                .windows(2)
+                .any(|pair| {
+                    segment_distance(p, pair[0], pair[1]) <= tolerance.max(*width as f64 / 2.)
+                })
+        }
+        Item::Highlight {
+            rect, transform, ..
+        }
+        | Item::Blur {
+            rect, transform, ..
+        }
+        | Item::Pixelate {
+            rect, transform, ..
+        } => point_in_bounds(untransformed(point, transform), *rect),
+        Item::Step {
+            radius, transform, ..
+        } => distance(point, transform.pos) <= radius + tolerance,
+        _ => item_bounds(item).is_some_and(|bounds| point_in_bounds(point, bounds)),
+    }
+}
+
+fn crate_corners([x, y, w, h]: Rect) -> [Point; 4] {
+    [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+}
+
 fn point_in_bounds(point: Point, bounds: Rect) -> bool {
     point[0] >= bounds[0]
         && point[0] <= bounds[0] + bounds[2]
         && point[1] >= bounds[1]
         && point[1] <= bounds[1] + bounds[3]
+}
+
+fn local_bounds(item: &Item) -> Option<Rect> {
+    let mut local = item.clone();
+    *transform_mut(&mut local) = Transform {
+        pos: [0., 0.],
+        origin: [0., 0.],
+        rotation: 0.,
+    };
+    item_bounds(&local)
+}
+
+fn item_controls(item: &Item) -> Option<SelectionControls> {
+    match item {
+        Item::Arrow {
+            p1, p2, transform, ..
+        }
+        | Item::Line {
+            p1, p2, transform, ..
+        } => Some(SelectionControls::Endpoints([
+            transformed(*p1, transform),
+            transformed(*p2, transform),
+        ])),
+        Item::Freehand { .. } => item_bounds(item).map(SelectionControls::MoveOnly),
+        _ if transform(item).rotation.abs() > 1e-9
+            || matches!(item, Item::Text { .. } | Item::Step { .. }) =>
+        {
+            let bounds = local_bounds(item)?;
+            let corners = crate::interaction::corners(bounds).map(|point| {
+                if matches!(item, Item::Step { .. }) {
+                    [
+                        point[0] + transform(item).pos[0],
+                        point[1] + transform(item).pos[1],
+                    ]
+                } else {
+                    transformed(point, transform(item))
+                }
+            });
+            Some(SelectionControls::Quad {
+                corners,
+                uniform: matches!(item, Item::Text { .. } | Item::Step { .. }),
+            })
+        }
+        _ => item_bounds(item).map(SelectionControls::Box),
+    }
+}
+
+fn transform(item: &Item) -> &Transform {
+    match item {
+        Item::Arrow { transform, .. }
+        | Item::Line { transform, .. }
+        | Item::Rect { transform, .. }
+        | Item::Ellipse { transform, .. }
+        | Item::Freehand { transform, .. }
+        | Item::Highlight { transform, .. }
+        | Item::Text { transform, .. }
+        | Item::Step { transform, .. }
+        | Item::Pixelate { transform, .. }
+        | Item::Blur { transform, .. } => transform,
+    }
+}
+
+fn apply_selection_edit(item: &mut Item, edit: SelectionEdit) -> Result<(), String> {
+    match edit {
+        SelectionEdit::Move(delta) => {
+            if !valid_point(delta) {
+                return Err("Invalid drag position".into());
+            }
+            translate_item(item, delta);
+        }
+        SelectionEdit::Resize(target) => {
+            let current = item_bounds(item).ok_or("Missing selection bounds")?;
+            if !target.iter().all(|v| v.is_finite())
+                || target[2] < 1.
+                || target[3] < 1.
+                || current[2] <= f64::EPSILON
+                || current[3] <= f64::EPSILON
+            {
+                return Err("Invalid selection size".into());
+            }
+            for _ in 0..8 {
+                let bounds = item_bounds(item).ok_or("Missing selection bounds")?;
+                if bounds[2] <= f64::EPSILON || bounds[3] <= f64::EPSILON {
+                    break;
+                }
+                let mut x_probe = item.clone();
+                scale_item(&mut x_probe, [1.1, 1.]);
+                let mut y_probe = item.clone();
+                scale_item(&mut y_probe, [1., 1.1]);
+                let xb = item_bounds(&x_probe).ok_or("Missing selection bounds")?;
+                let yb = item_bounds(&y_probe).ok_or("Missing selection bounds")?;
+                let (a, b, c, d) = (
+                    (xb[2] - bounds[2]) * 10.,
+                    (yb[2] - bounds[2]) * 10.,
+                    (xb[3] - bounds[3]) * 10.,
+                    (yb[3] - bounds[3]) * 10.,
+                );
+                let determinant = a * d - b * c;
+                let (dx, dy) = (target[2] - bounds[2], target[3] - bounds[3]);
+                let scale = if determinant.abs() > 1e-6 {
+                    [
+                        (1. + (d * dx - b * dy) / determinant).clamp(0.05, 20.),
+                        (1. + (a * dy - c * dx) / determinant).clamp(0.05, 20.),
+                    ]
+                } else {
+                    let uniform = (target[2] / bounds[2] + target[3] / bounds[3]) / 2.;
+                    [uniform, uniform]
+                };
+                scale_item(item, scale);
+            }
+            let bounds = item_bounds(item).ok_or("Missing selection bounds")?;
+            translate_item(item, [target[0] - bounds[0], target[1] - bounds[1]]);
+        }
+        SelectionEdit::Rotate(degrees) => {
+            if !degrees.is_finite() {
+                return Err("Invalid selection rotation".into());
+            }
+            if (transform(item).rotation - degrees).abs() < 1e-9 {
+                return Ok(());
+            }
+            let bounds = item_bounds(item).ok_or("Missing selection bounds")?;
+            let center = [bounds[0] + bounds[2] / 2., bounds[1] + bounds[3] / 2.];
+            let local_center = untransformed(center, transform(item));
+            let transform = transform_mut(item);
+            transform.origin = local_center;
+            transform.pos = [center[0] - local_center[0], center[1] - local_center[1]];
+            transform.rotation = degrees;
+        }
+        SelectionEdit::ResizeLocal {
+            size,
+            anchor,
+            corner,
+        } => {
+            if corner > 3
+                || !valid_point(size)
+                || !valid_point(anchor)
+                || size.iter().any(|v| *v < 1.)
+            {
+                return Err("Invalid selection size".into());
+            }
+            for _ in 0..8 {
+                let bounds = local_bounds(item).ok_or("Missing selection bounds")?;
+                if bounds[2] <= f64::EPSILON || bounds[3] <= f64::EPSILON {
+                    return Err("Invalid selection bounds".into());
+                }
+                scale_item(item, [size[0] / bounds[2], size[1] / bounds[3]]);
+            }
+            let local =
+                crate::interaction::corners(local_bounds(item).ok_or("Missing selection bounds")?)
+                    [3 - corner];
+            let current = if matches!(item, Item::Step { .. }) {
+                [
+                    local[0] + transform(item).pos[0],
+                    local[1] + transform(item).pos[1],
+                ]
+            } else {
+                transformed(local, transform(item))
+            };
+            translate_item(item, [anchor[0] - current[0], anchor[1] - current[1]]);
+        }
+        SelectionEdit::Endpoint(index, point) => {
+            if index > 1 || !valid_point(point) {
+                return Err("Invalid endpoint".into());
+            }
+            match item {
+                Item::Arrow {
+                    p1, p2, transform, ..
+                }
+                | Item::Line {
+                    p1, p2, transform, ..
+                } => {
+                    let local = untransformed(point, transform);
+                    if index == 0 { *p1 = local } else { *p2 = local }
+                }
+                _ => return Err("Selection has no endpoints".into()),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn transform_mut(item: &mut Item) -> &mut Transform {
@@ -1423,10 +1819,15 @@ fn scale_item(item: &mut Item, scale: Point) {
                 }
             }
         }
-        Item::Text { point_size, .. } => {
-            *point_size = ((*point_size as f64) * ((scale[0] + scale[1]) / 2.0))
-                .round()
-                .max(1.0) as i64
+        Item::Text {
+            point_size,
+            text_width,
+            ..
+        } => {
+            *point_size = ((*point_size as f64) * scale[1]).round().max(1.) as i64;
+            if *text_width > 0. {
+                *text_width *= scale[0];
+            }
         }
         Item::Step { radius, .. } => *radius *= (scale[0] + scale[1]) / 2.0,
     }
@@ -1572,8 +1973,12 @@ fn fill_triangle(image: &mut RgbaImage, a: Point, b: Point, c: Point, color: Rgb
     let sign = |p: Point, u: Point, v: Point| {
         (p[0] - v[0]) * (u[1] - v[1]) - (u[0] - v[0]) * (p[1] - v[1])
     };
-    for y in bounds[1].floor() as i32..=(bounds[1] + bounds[3]).ceil() as i32 {
-        for x in bounds[0].floor() as i32..=(bounds[0] + bounds[2]).ceil() as i32 {
+    for y in (bounds[1].floor() as i32).max(0)
+        ..=((bounds[1] + bounds[3]).ceil() as i32).min(image.height() as i32 - 1)
+    {
+        for x in (bounds[0].floor() as i32).max(0)
+            ..=((bounds[0] + bounds[2]).ceil() as i32).min(image.width() as i32 - 1)
+        {
             let p = [x as f64 + 0.5, y as f64 + 0.5];
             let s1 = sign(p, a, b);
             let s2 = sign(p, b, c);
@@ -1601,8 +2006,12 @@ fn draw_rect(
         rect[3] + half * 2.0,
     ];
     let bounds = transformed_rect_bounds(outer, transform);
-    for y in bounds[1].floor() as i32..=(bounds[1] + bounds[3]).ceil() as i32 {
-        for x in bounds[0].floor() as i32..=(bounds[0] + bounds[2]).ceil() as i32 {
+    for y in (bounds[1].floor() as i32).max(0)
+        ..=((bounds[1] + bounds[3]).ceil() as i32).min(image.height() as i32 - 1)
+    {
+        for x in (bounds[0].floor() as i32).max(0)
+            ..=((bounds[0] + bounds[2]).ceil() as i32).min(image.width() as i32 - 1)
+        {
             let point = untransformed([x as f64 + 0.5, y as f64 + 0.5], transform);
             if point[0] < outer[0]
                 || point[1] < outer[1]
@@ -1631,41 +2040,29 @@ fn draw_ellipse(
     color: RgbaColor,
     transform: &Transform,
 ) {
-    let rx = rect[2] / 2.0;
-    let ry = rect[3] / 2.0;
-    if rx <= 0.0 || ry <= 0.0 {
+    if rect[2] <= 0. || rect[3] <= 0. {
         return;
     }
-    let half = (width / 2.0).max(0.5);
-    let bounds = transformed_rect_bounds(
-        [
-            rect[0] - half,
-            rect[1] - half,
-            rect[2] + half * 2.0,
-            rect[3] + half * 2.0,
-        ],
-        transform,
-    );
-    let center = [rect[0] + rx, rect[1] + ry];
-    let tolerance = half / rx.min(ry).max(1.0);
-    for y in bounds[1].floor() as i32..=(bounds[1] + bounds[3]).ceil() as i32 {
-        for x in bounds[0].floor() as i32..=(bounds[0] + bounds[2]).ceil() as i32 {
-            let point = untransformed([x as f64 + 0.5, y as f64 + 0.5], transform);
-            let radial = (((point[0] - center[0]) / rx).powi(2)
-                + ((point[1] - center[1]) / ry).powi(2))
-            .sqrt();
-            if (radial - 1.0).abs() <= tolerance {
-                blend_pixel(image, x, y, color);
-            }
-        }
+    for pair in crate::interaction::ellipse_points(rect).windows(2) {
+        stroke_segment(
+            image,
+            transformed(pair[0], transform),
+            transformed(pair[1], transform),
+            width,
+            color,
+        );
     }
 }
 
 fn draw_highlight(image: &mut RgbaImage, rect: Rect, mut color: RgbaColor, transform: &Transform) {
     color[3] = ((color[3] as f32) * (90.0 / 255.0)).round() as u8;
     let bounds = transformed_rect_bounds(rect, transform);
-    for y in bounds[1].floor() as i32..=(bounds[1] + bounds[3]).ceil() as i32 {
-        for x in bounds[0].floor() as i32..=(bounds[0] + bounds[2]).ceil() as i32 {
+    for y in (bounds[1].floor() as i32).max(0)
+        ..=((bounds[1] + bounds[3]).ceil() as i32).min(image.height() as i32 - 1)
+    {
+        for x in (bounds[0].floor() as i32).max(0)
+            ..=((bounds[0] + bounds[2]).ceil() as i32).min(image.width() as i32 - 1)
+        {
             let point = untransformed([x as f64 + 0.5, y as f64 + 0.5], transform);
             if point[0] >= rect[0]
                 && point[0] <= rect[0] + rect[2]
@@ -2281,6 +2678,132 @@ mod tests {
     }
 
     #[test]
+    fn resize_rotated_annotations_tracks_target_dimensions_and_preserves_centered_rotation() {
+        for degrees in [0., 30., 90., 180., 270.] {
+            let mut document = Document::from_image(PathBuf::from("test.png"), image());
+            document
+                .add_annotation(
+                    Tool::Blur,
+                    &[[100., 100.], [240., 180.]],
+                    &EditStyle::default(),
+                )
+                .unwrap();
+            document.set_selection_rotation(degrees);
+            let [x, y, w, h] = document.selection_bounds().unwrap();
+            let target = if degrees == 30. {
+                [x, y, w * 1.2, h * 1.2]
+            } else {
+                [x, y, w * 1.5, h * 0.8]
+            };
+            let snapshot = document.selection_drag_preview().unwrap();
+            let (pixels, _) = snapshot.render_edit(SelectionEdit::Resize(target)).unwrap();
+            assert!(document.reshape_selection(target));
+            let actual = document.selection_bounds().unwrap();
+            for i in 0..4 {
+                assert!(
+                    (actual[i] - target[i]).abs() < 0.01,
+                    "{degrees}: {actual:?} vs {target:?}"
+                );
+            }
+            assert_eq!(document.render_export().unwrap(), pixels);
+            assert!(document.undo());
+            assert_eq!(document.selection_bounds(), Some([x, y, w, h]));
+        }
+    }
+
+    #[test]
+    fn eccentric_ellipse_hit_testing_rejects_empty_space_at_every_zoom() {
+        let mut document = Document::from_image(PathBuf::from("test.png"), image());
+        document
+            .add_annotation(
+                Tool::Ellipse,
+                &[[100., 100.], [500., 120.]],
+                &EditStyle::default(),
+            )
+            .unwrap();
+        for scale in [0.1, 0.5, 1., 4.] {
+            let tolerance = 6. / scale;
+            assert_eq!(
+                document.select_at_with_tolerance([500. + tolerance + 10., 110.], tolerance),
+                None
+            );
+            assert_eq!(
+                document.select_at_with_tolerance([500. + tolerance * 0.8, 110.], tolerance),
+                Some(0)
+            );
+        }
+        assert_eq!(document.select_at_with_tolerance([600., 110.], 6.), None);
+        document.base = RgbaImage::from_pixel(700, 200, ImageRgba([255, 255, 255, 255]));
+        let rendered = document.render_export().unwrap();
+        assert_eq!(rendered.get_pixel(480, 110).0, [255, 255, 255, 255]);
+        assert_ne!(rendered.get_pixel(499, 110).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn nonzero_origin_transform_roundtrip_rotated_reselection_and_text_caret() {
+        let transform = Transform {
+            pos: [230., 140.],
+            origin: [75., 48.],
+            rotation: 45.,
+        };
+        for p in [[0., 0.], [75., 48.], [300., 150.]] {
+            let actual = untransformed(transformed(p, &transform), &transform);
+            assert!((actual[0] - p[0]).abs() < 1e-8 && (actual[1] - p[1]).abs() < 1e-8);
+        }
+        let mut document = Document::from_image(PathBuf::from("test.png"), image());
+        document
+            .add_annotation(
+                Tool::Box,
+                &[[100., 100.], [240., 180.]],
+                &EditStyle::default(),
+            )
+            .unwrap();
+        document.set_selection_rotation(45.);
+        let item = &document.items[0];
+        let edge = transformed([170., 100.], super::transform(item));
+        assert_eq!(document.select_at(edge), Some(0));
+        document
+            .add_annotation(
+                Tool::Text,
+                &[[300., 200.]],
+                &EditStyle {
+                    text: "Rotate me".into(),
+                    ..EditStyle::default()
+                },
+            )
+            .unwrap();
+        document.set_selection_rotation(45.);
+        let index = document.selected_index().unwrap();
+        let text = "Rotate me";
+        let (_, caret, height) = document
+            .text_draft_geometry(Some(index), [300., 200.], text, 3, &EditStyle::default())
+            .unwrap();
+        let theta = 45_f64.to_radians();
+        let click = [
+            caret[0] - theta.sin() * height / 2.,
+            caret[1] + theta.cos() * height / 2.,
+        ];
+        assert_eq!(
+            document.text_cursor_at(
+                Some(index),
+                [300., 200.],
+                text,
+                &EditStyle::default(),
+                click
+            ),
+            Some(3)
+        );
+        let quads = document
+            .text_selection_quads(Some(index), [300., 200.], text, 0..3, &EditStyle::default())
+            .unwrap();
+        assert_eq!(quads.len(), 3);
+        for quad in quads {
+            let edge = [quad[1][0] - quad[0][0], quad[1][1] - quad[0][1]];
+            assert!((edge[0] - edge[1]).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn translated_selection_changes_hit_bounds() {
         let mut document = Document::from_image(PathBuf::from("test.png"), image());
         document
@@ -2290,9 +2813,9 @@ mod tests {
                 &EditStyle::default(),
             )
             .unwrap();
-        assert_eq!(document.select_at([20.0, 20.0]), Some(0));
+        assert_eq!(document.select_at([30.0, 20.0]), Some(0));
         assert!(document.translate_selection([30.0, 0.0]));
         assert_eq!(document.select_at([20.0, 20.0]), None);
-        assert_eq!(document.select_at([50.0, 20.0]), Some(0));
+        assert_eq!(document.select_at([60.0, 20.0]), Some(0));
     }
 }

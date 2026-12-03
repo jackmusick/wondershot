@@ -10,8 +10,9 @@ use crate::{
         SettingsTab, TimelineEdge, normalized_rect, number_title,
     },
     capture::{CaptureTarget, RecordingTarget},
-    document::Tool,
+    document::{SelectionControls, Tool},
     integration::{self, AiTool},
+    interaction::{self, Handle},
     theme::{self, Theme},
 };
 
@@ -19,7 +20,7 @@ use crate::{
 pub struct ToolButton {
     command: Command,
     glyph: &'static str,
-    label: &'static str,
+    pub(crate) label: &'static str,
     width: f32,
     active: bool,
     enabled: bool,
@@ -368,6 +369,7 @@ impl Gallery {
     fn canvas(&self, cx: &Context<Self>) -> Div {
         let canvas_shadow = rgba(self.theme.canvas_shadow);
         let surface = div()
+            .debug_selector(|| "editor-canvas".to_string())
             .flex_1()
             .min_w(px(0.))
             .min_h(px(0.))
@@ -430,12 +432,49 @@ impl Gallery {
                     &self.style,
                 )
                 .ok()
+                .map(|(bounds, caret, height)| {
+                    (
+                        bounds,
+                        caret,
+                        height,
+                        self.editor()
+                            .and_then(|editor| editor.document.as_ref())
+                            .map_or(0., |doc| doc.selection_rotation()),
+                    )
+                })
         });
+        let selection_paint = inline
+            .and_then(|input| {
+                self.editor()?
+                    .document
+                    .as_ref()?
+                    .text_selection_quads(
+                        input.annotation_item,
+                        input.annotation.unwrap_or_default(),
+                        &input.value,
+                        input.selection_range()?,
+                        &self.style,
+                    )
+                    .ok()
+            })
+            .unwrap_or_default();
         let selection = if inline.is_some() {
             None
         } else {
             self.selection_drag_bounds.or(selection)
         };
+        let controls = if inline.is_some() {
+            None
+        } else {
+            self.selection_drag_controls.or_else(|| {
+                self.editor()
+                    .and_then(|editor| editor.document.as_ref())
+                    .and_then(|document| document.selection_controls())
+            })
+        };
+        let video_selection = self.video_selection_bounds();
+        let hover_handle = self.hover_handle;
+        let dragging = self.drag.as_ref().and_then(|drag| drag.adjustment);
         let zoom = if self.video().is_some() {
             None
         } else {
@@ -445,6 +484,7 @@ impl Gallery {
         let drag = self
             .drag
             .as_ref()
+            .filter(|drag| drag.adjustment.is_none())
             .map(|drag| (drag.points.clone(), drag.video_adjustment));
         let accent = self.theme.accent;
         let tool = self.tool;
@@ -455,10 +495,17 @@ impl Gallery {
         let is_blur = self.video().is_some_and(|video| video.draw_blur);
         let surface = surface
             .cursor(
-                if self.video().is_some() && !is_blur || tool == Tool::Select {
-                    CursorStyle::Arrow
-                } else {
-                    CursorStyle::Crosshair
+                match dragging.and_then(|gesture| gesture.handle).or(hover_handle) {
+                    Some(Handle::Corner(0 | 3)) => CursorStyle::ResizeUpLeftDownRight,
+                    Some(Handle::Corner(_)) => CursorStyle::ResizeUpRightDownLeft,
+                    Some(Handle::Rotation) => CursorStyle::ClosedHand,
+                    Some(Handle::Endpoint(_)) => CursorStyle::Crosshair,
+                    None if inline.is_some() => CursorStyle::IBeam,
+                    None if dragging.is_some() => CursorStyle::ClosedHand,
+                    None if self.video().is_some() && !is_blur || tool == Tool::Select => {
+                        CursorStyle::Arrow
+                    }
+                    None => CursorStyle::Crosshair,
                 },
             )
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
@@ -486,18 +533,10 @@ impl Gallery {
                     cx.notify();
                 }),
             )
-            .on_scroll_wheel(cx.listener(|app, event: &ScrollWheelEvent, window, cx| {
+            .on_scroll_wheel(cx.listener(|app, event: &ScrollWheelEvent, _, cx| {
                 if event.modifiers.control || event.modifiers.platform {
                     let delta = event.delta.pixel_delta(px(16.)).y;
-                    app.command(
-                        if delta >= px(0.) {
-                            Command::ZoomIn
-                        } else {
-                            Command::ZoomOut
-                        },
-                        window,
-                        cx,
-                    );
+                    app.zoom_at(event.position, if delta >= px(0.) { 1.25 } else { 0.8 }, cx);
                 }
             }));
         surface
@@ -505,7 +544,10 @@ impl Gallery {
                 canvas(
                     move |bounds, _, cx| {
                         let fit = Fit::new(bounds, dims, zoom, pan);
-                        let _ = view.update(cx, |app, _| app.fit = Some(fit));
+                        let _ = view.update(cx, |app, _| {
+                            app.fit = Some(fit);
+                            app.canvas_bounds = Some(bounds);
+                        });
                         fit
                     },
                     move |_, fit, window, _| {
@@ -533,58 +575,132 @@ impl Gallery {
                                 false,
                             );
                         }
-                        if let Some((mut bounds, caret, height)) = inline_paint {
+                        for quad in selection_paint {
+                            let mut path = PathBuilder::fill();
+                            path.move_to(fit.screen_point(quad[0]));
+                            for i in [1, 3, 2] {
+                                path.line_to(fit.screen_point(quad[i]));
+                            }
+                            path.close();
+                            if let Ok(path) = path.build() {
+                                window.paint_path(path, rgba((accent << 8) | 0x55));
+                            }
+                        }
+                        if let Some((mut bounds, caret, height, rotation)) = inline_paint {
                             bounds[2] = bounds[2].max(height * 0.6);
                             bounds[3] = bounds[3].max(height * 1.2);
                             outline(window, fit.rect(bounds), rgb(accent), 1.);
-                            let origin = fit.screen_point(caret);
-                            window.paint_quad(fill(
-                                Bounds {
-                                    origin,
-                                    size: size(px(1.5), px(height as f32 * fit.scale)),
-                                },
-                                rgb(accent),
-                            ));
+                            let radians = rotation.to_radians();
+                            let end = [
+                                caret[0] - radians.sin() * height,
+                                caret[1] + radians.cos() * height,
+                            ];
+                            let mut path = PathBuilder::stroke(px(1.5));
+                            path.move_to(fit.screen_point(caret));
+                            path.line_to(fit.screen_point(end));
+                            if let Ok(path) = path.build() {
+                                window.paint_path(path, rgb(accent));
+                            }
                         }
                         for redaction in redactions {
                             let rect = fit.rect(redaction);
                             window.paint_quad(fill(rect, rgba(0x00000044)));
                             outline(window, rect, rgb(accent), 1.);
                         }
-                        if let Some(selection) = selection {
-                            let rect = fit.rect(selection);
+                        if let Some(bounds) = video_selection {
+                            let rect = fit.rect(bounds);
                             outline(window, rect, rgb(accent), 1.);
-                            let mid = point(rect.center().x, rect.top());
-                            window.paint_quad(fill(
-                                Bounds {
-                                    origin: point(mid.x, mid.y - px(18.)),
-                                    size: size(px(1.), px(18.)),
-                                },
-                                rgb(accent),
-                            ));
+                            let center = rect.bottom_right();
+                            let radius = if hover_handle == Some(Handle::Corner(3)) {
+                                6.
+                            } else {
+                                4.5
+                            };
                             window.paint_quad(quad(
                                 Bounds {
-                                    origin: point(mid.x - px(3.), mid.y - px(21.)),
-                                    size: size(px(7.), px(7.)),
+                                    origin: center - point(px(radius), px(radius)),
+                                    size: size(px(radius * 2.), px(radius * 2.)),
                                 },
-                                px(4.),
+                                px(1.),
+                                rgb(0xffffff),
+                                px(1.5),
                                 rgb(accent),
-                                px(0.),
-                                transparent_black(),
                                 BorderStyle::Solid,
                             ));
-                            for corner in [
-                                rect.origin,
-                                rect.top_right(),
-                                rect.bottom_left(),
-                                rect.bottom_right(),
-                            ] {
-                                window.paint_quad(fill(
+                        }
+                        if let Some(bounds) = selection {
+                            if !matches!(
+                                controls,
+                                Some(
+                                    SelectionControls::Endpoints(_)
+                                        | SelectionControls::Quad { .. }
+                                )
+                            ) {
+                                outline(window, fit.rect(bounds), rgb(accent), 1.);
+                            }
+                        }
+                        if let Some(controls) = controls {
+                            let handles = interaction::handles(controls, f64::from(fit.scale));
+                            let corners = match controls {
+                                SelectionControls::Quad { corners, .. } => Some(corners),
+                                SelectionControls::Box(bounds) => {
+                                    Some(interaction::corners(bounds))
+                                }
+                                _ => None,
+                            };
+                            if let Some(corners) = corners {
+                                if matches!(controls, SelectionControls::Quad { .. }) {
+                                    let mut border = PathBuilder::stroke(px(1.));
+                                    for (i, index) in [0, 1, 3, 2, 0].into_iter().enumerate() {
+                                        if i == 0 {
+                                            border.move_to(fit.screen_point(corners[index]));
+                                        } else {
+                                            border.line_to(fit.screen_point(corners[index]));
+                                        }
+                                    }
+                                    if let Ok(border) = border.build() {
+                                        window.paint_path(border, rgb(accent));
+                                    }
+                                }
+                                if let Some((_, rotation)) = handles
+                                    .iter()
+                                    .find(|(handle, _)| *handle == Handle::Rotation)
+                                {
+                                    let top = [
+                                        (corners[0][0] + corners[1][0]) / 2.,
+                                        (corners[0][1] + corners[1][1]) / 2.,
+                                    ];
+                                    let mut stem = PathBuilder::stroke(px(1.));
+                                    stem.move_to(fit.screen_point(top));
+                                    stem.line_to(fit.screen_point(*rotation));
+                                    if let Ok(stem) = stem.build() {
+                                        window.paint_path(stem, rgb(accent));
+                                    }
+                                }
+                            }
+                            for (handle, point) in handles {
+                                let center = fit.screen_point(point);
+                                let hovered = hover_handle == Some(handle)
+                                    || dragging
+                                        .is_some_and(|gesture| gesture.handle == Some(handle));
+                                let radius = if hovered { 6. } else { 4.5 };
+                                window.paint_quad(quad(
                                     Bounds {
-                                        origin: corner - point(px(3.), px(3.)),
-                                        size: size(px(6.), px(6.)),
+                                        origin: center - gpui::point(px(radius), px(radius)),
+                                        size: size(px(radius * 2.), px(radius * 2.)),
                                     },
+                                    px(
+                                        if matches!(handle, Handle::Rotation | Handle::Endpoint(_))
+                                        {
+                                            radius
+                                        } else {
+                                            1.
+                                        },
+                                    ),
+                                    rgb(if hovered { accent } else { 0xffffff }),
+                                    px(1.5),
                                     rgb(accent),
+                                    BorderStyle::Solid,
                                 ));
                             }
                         }
@@ -605,14 +721,51 @@ impl Gallery {
                                 if let Ok(path) = path.build() {
                                     window.paint_path(path, rgb(color));
                                 }
+                                if tool == Tool::Arrow {
+                                    let [left, right] =
+                                        interaction::arrow_head(*start, *end, width as f64);
+                                    let mut head = PathBuilder::fill();
+                                    head.move_to(fit.screen_point(*end));
+                                    head.line_to(fit.screen_point(left));
+                                    head.line_to(fit.screen_point(right));
+                                    head.close();
+                                    if let Ok(head) = head.build() {
+                                        window.paint_path(head, rgb(color));
+                                    }
+                                }
                             } else if tool != Tool::Select || is_blur {
                                 let geometry = video_adjustment.map_or_else(
                                     || normalized_rect(*start, *end),
                                     |adjustment| adjustment.bounds(*start, *end, dims),
                                 );
+                                let geometry = match tool {
+                                    Tool::CutoutVertical => {
+                                        interaction::cut_preview(geometry, false, dims)
+                                    }
+                                    Tool::CutoutHorizontal => {
+                                        interaction::cut_preview(geometry, true, dims)
+                                    }
+                                    _ => geometry,
+                                };
                                 let rect = fit.rect(geometry);
                                 if tool == Tool::Highlight {
-                                    window.paint_quad(fill(rect, rgba(0xffe00059)));
+                                    window.paint_quad(fill(rect, rgba((color << 8) | 0x59)));
+                                } else if tool == Tool::Ellipse {
+                                    let mut ellipse =
+                                        PathBuilder::stroke(px((width as f32 * fit.scale).max(1.)));
+                                    for (index, p) in interaction::ellipse_points(geometry)
+                                        .into_iter()
+                                        .enumerate()
+                                    {
+                                        if index == 0 {
+                                            ellipse.move_to(fit.screen_point(p));
+                                        } else {
+                                            ellipse.line_to(fit.screen_point(p));
+                                        }
+                                    }
+                                    if let Ok(path) = ellipse.build() {
+                                        window.paint_path(path, rgb(color));
+                                    }
                                 } else {
                                     outline(
                                         window,
@@ -1052,6 +1205,22 @@ impl Gallery {
                         .child(message),
                 )
             })
+            .when(
+                self.editor().is_some_and(|editor| editor.save_error),
+                |row| {
+                    row.child(
+                        self.action_control(
+                            "retry-save",
+                            "Retry save",
+                            Command::RetrySave,
+                            false,
+                            !self.busy,
+                            cx,
+                        )
+                        .debug_selector(|| "retry-save".to_string()),
+                    )
+                },
+            )
             .when(self.video().is_none(), |row| {
                 row.child(
                     div()
@@ -1461,6 +1630,29 @@ impl Gallery {
             .id("timeline")
             .role(Role::Slider)
             .aria_label("Seek video")
+            .debug_selector(|| "seek-video".to_string())
+            .tab_index(0)
+            .on_key_down(cx.listener(move |app, event: &KeyDownEvent, window, cx| {
+                let current = app.video().map_or(0., |video| video.position);
+                let delta = if event.keystroke.modifiers.shift {
+                    1.
+                } else {
+                    0.1
+                };
+                let position = match event.keystroke.key.as_str() {
+                    "left" => current - delta,
+                    "right" => current + delta,
+                    "home" => 0.,
+                    "end" => duration,
+                    _ => return,
+                };
+                app.command(
+                    Command::Seek((position / duration).clamp(0., 1.)),
+                    window,
+                    cx,
+                );
+                cx.stop_propagation();
+            }))
             .aria_value(format!("{:.2} seconds", video.position))
             .relative()
             .flex_1()
@@ -2018,10 +2210,16 @@ impl Gallery {
                 id,
                 label,
                 self.setting(setting),
-                true,
+                Self::setting_supported(setting),
                 Command::Toggle(setting),
                 cx,
             )
+            .when(!Self::setting_supported(setting), |control| {
+                control.tooltip(move |_, cx| {
+                    cx.new(|_| ToolTip("Not supported on this platform".into(), theme))
+                        .into()
+                })
+            })
         };
         let settings = self.ui_settings();
         let devices = |choice: SettingsChoice| {

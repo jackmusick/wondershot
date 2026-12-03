@@ -108,6 +108,7 @@ pub fn toolbar_button(
         .id(id)
         .role(Role::Button)
         .aria_label(label)
+        .debug_selector(move || label.to_string())
         .group(id)
         .flex_none()
         .w(px(width))

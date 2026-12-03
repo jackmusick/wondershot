@@ -28,6 +28,13 @@ pub struct DragSession {
 }
 
 impl DragSession {
+    #[cfg(test)]
+    pub fn completed_for_test(outcome: DragOutcome) -> Self {
+        let (sender, completion) = async_channel::bounded(1);
+        sender.try_send(Ok(outcome)).unwrap();
+        Self { completion }
+    }
+
     /// Return the result when the native drag finishes, otherwise `Ok(None)`.
     pub fn try_finish(&self) -> Result<Option<DragOutcome>, String> {
         match self.completion.try_recv() {

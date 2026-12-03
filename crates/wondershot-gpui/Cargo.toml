@@ -39,7 +39,11 @@ ksni = { version = "0.3.7", default-features = false, features = ["blocking", "t
 x11rb = { version = "0.13", features = ["allow-unsafe-code"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net"] }
 
+[dev-dependencies]
+gpui = { git = "https://github.com/zed-industries/zed", rev = "c7aea6cbbd43a5849c4f8be6cbd74789e9ca48c6", features = ["test-support"] }
+
 [features]
+runtime-shaders = ["gpui_platform/runtime_shaders"]
 default = ["bgremove"]
 bgremove = ["wondershot-core/bgremove-onnx"]
 macos-preview = []

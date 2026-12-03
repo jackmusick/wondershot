@@ -1,5 +1,8 @@
 use image::RgbaImage;
-use std::{io::Cursor, path::Path};
+use std::{
+    io::Cursor,
+    path::{Path, PathBuf},
+};
 use wondershot_core::{ai, bgremove, graph, settings::Settings, sidecar};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,3 +178,121 @@ pub fn edit_with_ai(tool: AiTool, path: &Path, settings: &Settings) -> Result<Ai
         AiTool::RemoveBackground => unreachable!(),
     }
 }
+
+/// Network/account boundary. Native UI tests supply deterministic services;
+/// normal builds keep the same provider implementations and credential store.
+pub trait CameraFrames: Send {
+    fn next_frame(&mut self, timeout_ms: u64) -> Option<Vec<u8>>;
+}
+impl CameraFrames for wondershot_core::camera::CameraStream {
+    fn next_frame(&mut self, timeout_ms: u64) -> Option<Vec<u8>> {
+        self.next_jpeg_timeout(timeout_ms)
+    }
+}
+
+pub trait PendingGraphConnection: Send {
+    fn save(self: Box<Self>) -> Result<String, String>;
+}
+impl PendingGraphConnection for graph::GraphConnection {
+    fn save(self: Box<Self>) -> Result<String, String> {
+        (*self).save()
+    }
+}
+
+pub trait IntegrationBackend: Send + Sync {
+    fn finish_graph_auth(
+        &self,
+        auth: &graph::InteractiveAuth,
+        url: &str,
+    ) -> Result<Box<dyn PendingGraphConnection>, String> {
+        finish_graph_interactive_auth(auth, url)
+            .map(|connection| Box::new(connection) as Box<dyn PendingGraphConnection>)
+    }
+    fn quit(&self, cx: &gpui::App) {
+        cx.quit()
+    }
+    fn start_drag(
+        &self,
+        path: &Path,
+        window: &gpui::Window,
+    ) -> Result<crate::native_drag::DragSession, String> {
+        crate::native_drag::start(path, window)
+    }
+    fn open_camera(&self, label: &str) -> Result<Box<dyn CameraFrames>, String> {
+        wondershot_core::camera::open(label).map(|stream| Box::new(stream) as Box<dyn CameraFrames>)
+    }
+    fn media_devices(&self) -> Result<MediaDevices, String> {
+        media_devices()
+    }
+    fn edit_with_ai(
+        &self,
+        tool: AiTool,
+        path: &Path,
+        settings: &Settings,
+    ) -> Result<AiOutput, String> {
+        edit_with_ai(tool, path, settings)
+    }
+    fn test_ai_connection(&self, settings: &Settings) -> Result<String, String> {
+        test_ai_connection(settings)
+    }
+    fn default_provider(&self, settings: &Settings) -> String {
+        wondershot_core::share::default_provider(settings)
+    }
+    fn share_file(
+        &self,
+        settings: &Settings,
+        path: &str,
+        provider: &str,
+    ) -> Result<String, String> {
+        wondershot_core::share::share_file(settings, path, provider)
+    }
+    fn sharepoint_sites(&self, query: &str) -> Result<Vec<serde_json::Value>, String> {
+        sharepoint_sites(query)
+    }
+    fn sharepoint_site_drives(&self, site: &str) -> Result<Vec<serde_json::Value>, String> {
+        sharepoint_site_drives(site)
+    }
+    fn graph_device_code(&self, client: &str) -> Result<serde_json::Value, String> {
+        graph::request_device_code(client)
+    }
+    fn graph_poll(
+        &self,
+        client: &str,
+        code: &str,
+    ) -> Result<Option<(serde_json::Value, String)>, String> {
+        let Some(tokens) = graph::poll_token(client, code)? else {
+            return Ok(None);
+        };
+        let token = tokens["access_token"]
+            .as_str()
+            .ok_or("Microsoft returned no access token")?;
+        let account = graph::whoami(token)?;
+        Ok(Some((tokens, account)))
+    }
+    fn graph_save_tokens(
+        &self,
+        tokens: &serde_json::Value,
+        client: &str,
+        account: &str,
+    ) -> Result<(), String> {
+        graph::save_tokens(tokens, client, account)
+    }
+    fn graph_account(&self) -> String {
+        graph::connected_account()
+    }
+    fn copy_text(&self, text: &str) -> bool {
+        wondershot_core::clipboard::copy_text(text).unwrap_or(false)
+    }
+    fn graph_disconnect(&self) {
+        graph::disconnect()
+    }
+    fn reveal(&self, path: &Path) -> Result<(), String> {
+        crate::media::reveal(path)
+    }
+    fn trash(&self, paths: &[PathBuf]) -> Result<(), String> {
+        crate::media::trash(paths)
+    }
+}
+
+pub struct NativeIntegrations;
+impl IntegrationBackend for NativeIntegrations {}
