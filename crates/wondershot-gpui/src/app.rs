@@ -1723,6 +1723,18 @@ impl Gallery {
             .as_ref()
             .is_some_and(|input| input.field == Field::Annotation)
         {
+            let inside_text = self
+                .fit
+                .zip(
+                    self.input
+                        .as_ref()
+                        .and_then(|input| input.annotation_bounds),
+                )
+                .is_some_and(|(fit, bounds)| fit.rect(bounds).contains(&event.position));
+            if inside_text {
+                window.focus(&self.focus, cx);
+                return;
+            }
             self.submit_input(window, cx);
             return;
         }
